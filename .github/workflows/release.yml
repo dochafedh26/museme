@@ -1,0 +1,114 @@
+name: Release
+
+# Tag a release, e.g.:  git tag v1.0.0-rc3 && git push origin v1.0.0-rc3
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: build + publish release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test before release
+        run: |
+          go vet ./...
+          go test ./...
+
+      # Preferred path: scripts/build-release.sh owns the full build —
+      # agent, tray, client (linux/windows/darwin), staging the agent/tray
+      # binaries into cmd/museme-setup/assets/ for go:embed, then
+      # building MuseME-Setup.exe last. Output lands in dist/.
+      # If the script is absent, fall back to inline builds below.
+      - name: Build release artifacts
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -x scripts/build-release.sh ]; then
+            ./scripts/build-release.sh "$VERSION"
+          else
+            echo "scripts/build-release.sh not found; using inline build"
+            mkdir -p dist cmd/museme-setup/assets
+            export CGO_ENABLED=0
+            # 1. Windows agent + tray (also the setup embed assets).
+            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+              -o cmd/museme-setup/assets/museme-agent.exe ./cmd/museme-agent
+            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+              -o cmd/museme-setup/assets/museme-tray.exe ./cmd/museme-tray
+            cp cmd/museme-setup/assets/museme-agent.exe dist/
+            cp cmd/museme-setup/assets/museme-tray.exe dist/
+            # 2. Setup, now that its embedded assets exist.
+            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+              -o dist/MuseME-Setup.exe ./cmd/museme-setup
+            # 3. Clients.
+            GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+              -o dist/museme-client-linux-amd64 ./cmd/museme-client
+            GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "-s -w" \
+              -o dist/museme-client-windows-amd64.exe ./cmd/museme-client
+            GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags "-s -w" \
+              -o dist/museme-client-darwin-arm64 ./cmd/museme-client
+            # 4. Wrappers + skill, so a release is usable without the repo.
+            cp museme.sh museme.ps1 dist/
+            mkdir -p dist/skill && cp skill/SKILL.md dist/skill/
+          fi
+          ls -la dist/
+
+      # Code signing: runs only when signing is configured in repo
+      # settings (variable SIGNING_ENABLED=true + secrets). Until a
+      # certificate exists this is skipped and releases are unsigned;
+      # see docs/SIGNING.md. Signing must precede Checksums so sums
+      # cover the signed bytes the auto-updater verifies. NOTE: signtool
+      # needs a Windows runner (or self-hosted signer) — when enabling,
+      # move this step to a windows-latest job that downloads dist/.
+      - name: Sign release binaries (if configured)
+        if: vars.SIGNING_ENABLED == 'true'
+        shell: pwsh
+        env:
+          MUSEME_SIGN_THUMBPRINT: ${{ secrets.SIGN_THUMBPRINT }}
+          MUSEME_SIGN_DLIB: ${{ secrets.SIGN_DLIB }}
+          MUSEME_SIGN_METADATA: ${{ secrets.SIGN_METADATA }}
+        run: ./scripts/sign-release.ps1 -DistDir dist
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          # Hash every shipped file (recursively, stable order).
+          find . -type f ! -name SHA256SUMS -print0 | sort -z \
+            | xargs -0 sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: museme-${{ github.ref_name }}
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          prerelease=""
+          case "${{ github.ref_name }}" in
+            *-rc*|*-alpha*|*-beta*) prerelease="--prerelease" ;;
+          esac
+          # Flatten dist/ for release assets (skill/SKILL.md -> SKILL.md).
+          mkdir -p release-assets
+          find dist -type f -exec cp {} release-assets/ \;
+          gh release create "${{ github.ref_name }}" \
+            --title "MuseME ${{ github.ref_name }}" \
+            --generate-notes \
+            $prerelease \
+            release-assets/*

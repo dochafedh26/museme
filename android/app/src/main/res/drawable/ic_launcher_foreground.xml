@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MuseME mark: geometric M, top vertices are connection nodes joined
+     by a bridge arc. Safe zone: content within 27..81 of 108 canvas. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- bridge arc -->
+    <path android:strokeColor="#6622D3EE" android:strokeWidth="2.4"
+        android:strokeLineCap="round" android:fillColor="#00000000"
+        android:pathData="M36,40 A18,13 0 0 1 72,40" />
+    <!-- M left half (accent blue) -->
+    <path android:strokeColor="#0A84FF" android:strokeWidth="11"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:fillColor="#00000000"
+        android:pathData="M36,76 L36,40 L54,62" />
+    <!-- M right half (cyan) -->
+    <path android:strokeColor="#22D3EE" android:strokeWidth="11"
+        android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:fillColor="#00000000"
+        android:pathData="M54,62 L72,40 L72,76" />
+    <!-- connection nodes -->
+    <path android:fillColor="#0E9BFA"
+        android:pathData="M36,32 a8,8 0 1,0 0.01,0 Z" />
+    <path android:fillColor="#1FC4EC"
+        android:pathData="M72,32 a8,8 0 1,0 0.01,0 Z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M36,36.6 a3.4,3.4 0 1,0 0.01,0 Z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M72,36.6 a3.4,3.4 0 1,0 0.01,0 Z" />
+</vector>

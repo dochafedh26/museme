@@ -1,0 +1,49 @@
+# Build output
+/dist/
+/bin/
+*.exe
+*.dll
+*.test
+*.out
+
+# Embedded setup assets (built binaries staged for go:embed)
+/cmd/museme-setup/assets/*.exe
+
+# Client/agent binaries built in-tree
+/museme
+/museme-client
+/museme-tray
+/museme-setup
+
+# Keys, pairing material, local config — never commit
+*.key
+*.pem
+client.json
+config.json
+pairing*.txt
+.env
+.env.*
+
+# Logs and runtime state
+*.log
+audit.log
+watchdog.log
+
+# Local test/screenshot scratch
+/tmp/
+*.jpg
+*.png
+!docs/screenshots/*.png
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Brand icon assets are source, not scratch
+!/assets/icon/*.png
+
+*.syso
+!/android/app/src/main/res/mipmap-*/ic_launcher*.png

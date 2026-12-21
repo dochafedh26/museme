@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MuseME Tier 2 screen control. Gestures + window content are
+     required for tap/swipe/type and the bounded UI-tree dump.
+     Events are limited to what physical-input pause detection
+     needs. No touch exploration, no key-event filtering, no
+     accessibility screenshot (MediaProjection is the capture path,
+     with its own per-session system consent). -->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeTouchInteractionStart|typeTouchInteractionEnd|typeGestureDetectionStart|typeGestureDetectionEnd|typeViewClicked|typeViewLongClicked|typeContextClicked|typeViewScrolled|typeViewTextChanged|typeViewTextSelectionChanged|typeViewSelected|typeWindowStateChanged|typeViewFocused"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagReportViewIds|flagRetrieveInteractiveWindows"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:description="@string/accessibility_description"
+    android:notificationTimeout="0"
+    android:settingsActivity="com.medev.museme.MainActivity" />
