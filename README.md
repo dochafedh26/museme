@@ -1,6 +1,8 @@
 # MuseME
 
-<img src="assets/icon/museme-256.png" width="96" alt="MuseME icon">
+<img src="docs/screenshots/hero.png" width="900" alt="MuseME — let your Muse work on your machine, over your private tailnet, with your consent">
+
+<img src="docs/screenshots/museme-demo.gif" width="900" alt="MuseME demo: consent card, glowing screen-control frame, Android overlay, security model">
 
 **Let your Muse work on your machine — over your private tailnet, with your consent.**
 
@@ -181,7 +183,11 @@ Honest limits, so the claim above stays true:
 ## Screenshots
 
 
-_Real screenshots are being captured from clean-VM installs — see the [shot list](docs/screenshots/README.md). We never mock them up._
+Real captures only — we never mock up UI.
+
+<img src="docs/screenshots/android-overlay-consent.png" width="360" alt="Real Android overlay consent card: Approve / Deny with auto-deny countdown">
+
+<img src="docs/screenshots/social-card.png" width="900" alt="MuseME on GitHub">
 
 ## Roadmap
 
