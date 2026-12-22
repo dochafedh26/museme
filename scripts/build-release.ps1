@@ -8,7 +8,7 @@
 # keep $Version here in sync (it only names artifacts).
 $ErrorActionPreference = 'Stop'
 
-$Version = if ($env:VERSION) { $env:VERSION } else { '1.2.0' }
+$Version = if ($env:VERSION) { $env:VERSION } else { '1.2.3' }
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
