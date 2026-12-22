@@ -41,10 +41,20 @@
 //	... exec-elevated [-cwd dir] [-timeout 120] [-reason 'why'] '<command>'
 //	... launch [-elevated] 'D:\Workspace\app\setup.exe' [args...]
 //	... control-start [minutes] | control-stop
-//	... screenshot [-fast] /tmp/screen.jpg   (-fast: q60, max width 1280)
+//	... screenshot [-full] [-quality 60] [-max-width 1280]
+//	               [-region x,y,w,h] [-if-changed <frame_hash>] /tmp/screen.jpg
+//	               (fast default: q60, max width 1280; -full: q85, 1920)
 //	... ui-tree   (Android: bounded accessibility node tree, session only)
-//	... input-seq '[{"type":"click","x":10,"y":10},{"type":"wait","ms":300}]'
-//	... input [-label "Clicking Install"] move|click|drag|scroll|type|key|wait ...
+//	... input-seq [-speed fast|natural] [-verify /tmp/after.jpg]
+//	               [-region x,y,w,h] [-if-changed <hash>] '<json actions>'
+//	               (one request: batch, then one verify screenshot)
+//	... input [-label "Clicking Install"] [-speed fast|natural] move|click|...
+//	... voice-list | voice-wait [seconds] [-after <seq>|latest] | voice-ack <id>
+//	    voice-wait default arms at latest seq (no replay); -after 0 replays,
+//	    -after <seq> resumes a persisted listener cursor (see skill listener loop)
+//	... voice-reply <id> <text...>   (free-form voice inbox, v1.2)
+//	... activity -state thinking -label 'Navigate'   (cursor capsule, in-session)
+//	... activity clear
 //	museme-client keygen -key client.key   (manual/legacy setup)
 package main
 
@@ -73,6 +83,7 @@ import (
 	"strings"
 	"time"
 
+	"museme/internal/activity"
 	"museme/internal/pairing"
 	"museme/internal/proto"
 	"museme/internal/version"
@@ -161,7 +172,7 @@ type client struct {
 func newClient(addr string, key ed25519.PrivateKey, fingerprint string) *client {
 	c := &client{addr: addr, key: key, fingerprint: strings.ToLower(strings.TrimSpace(fingerprint))}
 	c.http = &http.Client{
-		Timeout:   900 * time.Second, // elevated: popup+UAC 180s + exec up to 600s
+		Timeout:   1200 * time.Second, // elevated: card 180s + UAC + exec up to 600s
 		Transport: &http.Transport{DialTLSContext: c.dialTLS},
 	}
 	return c
@@ -232,7 +243,7 @@ func (c *client) doCall(method, path string, payload any, sign bool) (map[string
 	if sign {
 		req.Header.Set(proto.HeaderTimestamp, strconv.FormatInt(ts, 10))
 		req.Header.Set(proto.HeaderNonce, nonce)
-		req.Header.Set(proto.HeaderSignature, proto.Sign(c.key, method, path, ts, nonce, body))
+		req.Header.Set(proto.HeaderSignature, proto.Sign(c.key, method, req.URL.Path, ts, nonce, body))
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -251,6 +262,10 @@ func (c *client) doCall(method, path string, payload any, sign bool) (map[string
 		return out, fmt.Errorf("HTTP %d: %v", resp.StatusCode, out["error"])
 	}
 	return out, nil
+}
+
+func isHTTPStatus(err error, status int) bool {
+	return err != nil && strings.HasPrefix(err.Error(), fmt.Sprintf("HTTP %d:", status))
 }
 
 // looksAccessDenied spots permission failures in normal exec output
@@ -273,6 +288,123 @@ func looksAccessDenied(text string) bool {
 func printJSON(v any) {
 	data, _ := json.MarshalIndent(v, "", "  ")
 	fmt.Println(string(data))
+}
+
+// decisionLine renders a consent decision for humans/Muse:
+// approved_once, approved_by_rule, denied_once, denied_always,
+// snoozed. Returns "" when the response carried no decision.
+func decisionLine(out map[string]any) string {
+	if out == nil {
+		return ""
+	}
+	d, _ := out["decision"].(string)
+	switch d {
+	case "approved_once":
+		return "decision: approved_once (human approved this once)"
+	case "approved_by_rule":
+		return "decision: approved_by_rule (exact-match rule; no card shown)"
+	case "denied_once":
+		return "decision: denied_once (do not retry without asking)"
+	case "denied_always":
+		return "decision: denied_always (blocked by rule; do not re-ask this exact thing)"
+	case "snoozed":
+		return "decision: snoozed (ask me later; retry later, not now)"
+	default:
+		return ""
+	}
+}
+
+func printDecision(out map[string]any) {
+	if line := decisionLine(out); line != "" {
+		fmt.Fprintln(os.Stderr, line)
+	}
+}
+
+// parseRegionFlag parses "x,y,w,h" screen-pixel crop regions.
+func parseRegionFlag(v string) (map[string]any, error) {
+	parts := strings.Split(v, ",")
+	if len(parts) != 4 {
+		return nil, fmt.Errorf("region must be x,y,w,h")
+	}
+	nums := make([]int, 4)
+	for i, part := range parts {
+		n, err := strconv.Atoi(strings.TrimSpace(part))
+		if err != nil {
+			return nil, fmt.Errorf("region must be x,y,w,h numbers")
+		}
+		nums[i] = n
+	}
+	if nums[0] < 0 || nums[1] < 0 || nums[2] <= 0 || nums[3] <= 0 {
+		return nil, fmt.Errorf("region x,y >= 0 and w,h > 0 required")
+	}
+	return map[string]any{"x": nums[0], "y": nums[1], "w": nums[2], "h": nums[3]}, nil
+}
+
+// shotFlags are the shared screenshot options (fast defaults).
+type shotFlags struct {
+	quality   int
+	maxWidth  int
+	region    map[string]any
+	ifChanged string
+}
+
+// parseShotFlags consumes leading screenshot flags, returning the
+// remaining args. Fast default q60/1280; -full = q85/1920; -fast is
+// accepted for compatibility (it is now the default).
+func parseShotFlags(rest []string) (shotFlags, []string, error) {
+	f := shotFlags{quality: 60, maxWidth: 1280}
+	for len(rest) > 0 && strings.HasPrefix(rest[0], "-") {
+		switch rest[0] {
+		case "-fast":
+			f.quality, f.maxWidth = 60, 1280
+			rest = rest[1:]
+		case "-full":
+			f.quality, f.maxWidth = 85, 1920
+			rest = rest[1:]
+		case "-quality", "-max-width", "-region", "-if-changed":
+			if len(rest) < 2 {
+				return f, nil, fmt.Errorf("%s needs a value", rest[0])
+			}
+			name, value := rest[0], rest[1]
+			rest = rest[2:]
+			switch name {
+			case "-quality":
+				n, err := strconv.Atoi(value)
+				if err != nil || n < 30 || n > 95 {
+					return f, nil, fmt.Errorf("-quality must be 30-95")
+				}
+				f.quality = n
+			case "-max-width":
+				n, err := strconv.Atoi(value)
+				if err != nil || n < 320 || n > 3840 {
+					return f, nil, fmt.Errorf("-max-width must be 320-3840")
+				}
+				f.maxWidth = n
+			case "-region":
+				region, err := parseRegionFlag(value)
+				if err != nil {
+					return f, nil, err
+				}
+				f.region = region
+			case "-if-changed":
+				f.ifChanged = value
+			}
+		default:
+			return f, rest, nil
+		}
+	}
+	return f, rest, nil
+}
+
+func (f shotFlags) apply(payload map[string]any) {
+	payload["quality"] = f.quality
+	payload["max_width"] = f.maxWidth
+	if f.region != nil {
+		payload["region"] = f.region
+	}
+	if f.ifChanged != "" {
+		payload["if_changed_hash"] = f.ifChanged
+	}
 }
 
 // parseInputAction builds an input action payload from CLI args:
@@ -363,6 +495,57 @@ func parseInputAction(args []string) (map[string]any, error) {
 		return map[string]any{"type": "wait", "ms": n[0]}, nil
 	}
 	return nil, fmt.Errorf("unknown input action %q", args[0])
+}
+
+// parseActivityArgs builds an activity session payload:
+//
+//	activity clear
+//	activity -state thinking|working|looking|typing|clicking|waiting|paused [-label '...']
+//	activity -label '...'            (state defaults to working)
+//
+// The capsule only exists inside a control session; clear is
+// always allowed. Validation mirrors the agent (internal/activity)
+// so mistakes fail locally with a clear message.
+func parseActivityArgs(args []string) (map[string]any, error) {
+	if len(args) == 1 && strings.EqualFold(args[0], "clear") {
+		return map[string]any{"kind": "activity", "activity_clear": true}, nil
+	}
+	state, label := "", ""
+	rest := args
+	for len(rest) > 0 {
+		name, value, hasValue := rest[0], "", false
+		if i := strings.Index(name, "="); i > 0 && strings.HasPrefix(name, "-") {
+			name, value, hasValue = name[:i], name[i+1:], true
+		}
+		if name != "-state" && name != "-label" {
+			return nil, fmt.Errorf("usage: activity -state thinking -label 'Navigate' | activity clear")
+		}
+		if !hasValue {
+			if len(rest) < 2 {
+				return nil, fmt.Errorf("activity %s needs a value", name)
+			}
+			value, rest = rest[1], rest[1:]
+		}
+		if name == "-state" {
+			state = value
+		} else {
+			label = value
+		}
+		rest = rest[1:]
+	}
+	if state == "" && label == "" {
+		return nil, fmt.Errorf("usage: activity -state thinking -label 'Navigate' | activity clear")
+	}
+	if state == "" {
+		state = string(activity.Working)
+	}
+	st, lbl, err := activity.Validate(state, label)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"kind": "activity", "activity_state": string(st), "activity_label": lbl,
+	}, nil
 }
 
 // --- Client config + pairing -------------------------------------------------
@@ -754,6 +937,67 @@ func runPair(code string, configPath string, deviceName string) error {
 	return nil
 }
 
+// parseVoiceWaitArgs parses voice-wait arguments:
+//
+//	voice-wait [seconds] [-after <seq>|latest]
+//	voice-wait [seconds] [<seq>]            (positional cursor)
+//	voice-wait -after=<seq>|--after <seq> [seconds]
+//
+// Default (no cursor): afterLatest — arm at the agent's current
+// seq, never replay old events. -after 0 explicitly replays from
+// the retained log. A persisted seq resumes exactly where the
+// last wait returned, so a listener loop can stay armed across
+// ack/reply without replaying or missing events in the gap.
+func parseVoiceWaitArgs(args []string) (seconds int, after int64, afterLatest bool, err error) {
+	seconds = 55
+	afterLatest = true
+	seenSeconds := false
+	setAfter := func(v string) error {
+		if v == "latest" {
+			after, afterLatest = 0, true
+			return nil
+		}
+		n, e := strconv.ParseInt(v, 10, 64)
+		if e != nil || n < 0 {
+			return fmt.Errorf("voice-wait -after must be a seq >= 0 or 'latest'")
+		}
+		after, afterLatest = n, false
+		return nil
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-after" || a == "--after":
+			if i+1 >= len(args) {
+				return 0, 0, false, fmt.Errorf("voice-wait -after needs a seq or 'latest'")
+			}
+			i++
+			if e := setAfter(args[i]); e != nil {
+				return 0, 0, false, e
+			}
+		case strings.HasPrefix(a, "-after=") || strings.HasPrefix(a, "--after="):
+			if e := setAfter(a[strings.Index(a, "=")+1:]); e != nil {
+				return 0, 0, false, e
+			}
+		case a == "latest":
+			after, afterLatest = 0, true
+		case strings.HasPrefix(a, "-"):
+			return 0, 0, false, fmt.Errorf("voice-wait: unknown flag %q (want [seconds] [-after <seq>|latest])", a)
+		case !seenSeconds:
+			n, e := strconv.Atoi(a)
+			if e != nil || n < 1 || n > 3600 {
+				return 0, 0, false, fmt.Errorf("voice-wait seconds must be 1-3600")
+			}
+			seconds, seenSeconds = n, true
+		default: // positional cursor: voice-wait 600 14
+			if e := setAfter(a); e != nil {
+				return 0, 0, false, e
+			}
+		}
+	}
+	return seconds, after, afterLatest, nil
+}
+
 func main() {
 	addr := flag.String("addr", "", "agent tailnet address host:port (overrides config)")
 	keyPath := flag.String("key", "", "client private key file (base64 seed; overrides config)")
@@ -763,7 +1007,7 @@ func main() {
 	flag.Parse()
 	args := flag.Args()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: museme-client [-device name] [-config path] [-addr host:port] [-key file] [-fingerprint hex] <pair|version|keygen|status|list|read|write|exec|exec-elevated|launch|clipboard|control-start|control-stop|screenshot|ui-tree|input|input-seq> ...")
+		fmt.Fprintln(os.Stderr, "usage: museme-client [-device name] [-config path] [-addr host:port] [-key file] [-fingerprint hex] <pair|version|keygen|status|list|read|write|exec|exec-elevated|launch|clipboard|control-start|control-stop|activity|screenshot|ui-tree|input|input-seq|voice-list|voice-wait|voice-ack|voice-reply> ...")
 		os.Exit(2)
 	}
 	if args[0] == "version" {
@@ -917,6 +1161,7 @@ func main() {
 						"consider exec-elevated (tray popup + UAC approval required)")
 				}
 			}
+			printDecision(out)
 			if err != nil {
 				if out != nil {
 					printJSON(out)
@@ -1027,25 +1272,39 @@ func main() {
 		})
 	case "control-stop":
 		out, err = c.call("POST", "/v1/session", map[string]any{"kind": "control_stop"})
+	case "activity":
+		payload, aerr := parseActivityArgs(args[1:])
+		if aerr != nil {
+			err = aerr
+			break
+		}
+		out, err = c.call("POST", "/v1/session", payload)
 	case "ui-tree":
 		// Android Tier 2: bounded accessibility node tree of the
 		// active window (password text redacted agent-side).
 		// Requires an active control session, like screenshot/input.
 		out, err = c.call("POST", "/v1/session", map[string]any{"kind": "ui_tree"})
 	case "screenshot":
-		rest := args[1:]
-		payload := map[string]any{"kind": "screenshot"}
-		if len(rest) > 0 && rest[0] == "-fast" {
-			payload["quality"] = 60
-			payload["max_width"] = 1280
-			rest = rest[1:]
-		}
-		if len(rest) < 1 {
-			err = fmt.Errorf("screenshot needs an output file: screenshot [-fast] <outfile.jpg>")
+		flags, rest, ferr := parseShotFlags(args[1:])
+		if ferr != nil {
+			err = ferr
 			break
 		}
+		if len(rest) < 1 {
+			err = fmt.Errorf("screenshot needs an output file: screenshot [-full] [-region x,y,w,h] [-if-changed hash] <outfile.jpg>")
+			break
+		}
+		payload := map[string]any{"kind": "screenshot"}
+		flags.apply(payload)
 		out, err = c.call("POST", "/v1/session", payload)
 		if err == nil {
+			if unchanged, _ := out["unchanged"].(bool); unchanged {
+				// Frame identical to -if-changed hash: keep the
+				// previous file, do not re-read the screen.
+				out["file"] = rest[0]
+				fmt.Fprintln(os.Stderr, "unchanged frame (hash match); previous screenshot kept")
+				break
+			}
 			encoded, _ := out["image_base64"].(string)
 			data, derr := base64.StdEncoding.DecodeString(encoded)
 			if derr != nil || len(data) == 0 {
@@ -1088,21 +1347,165 @@ func main() {
 			"kind": "input", "action": action,
 		})
 	case "input-seq":
-		if len(args) < 2 {
+		// One request: batch actions (fast motion default), then an
+		// optional verify screenshot in the same request.
+		rest := args[1:]
+		speed, verifyFile := "", ""
+		var shot shotFlags
+		shot.quality, shot.maxWidth = 60, 1280
+		for len(rest) > 0 && strings.HasPrefix(rest[0], "-") {
+			name := rest[0]
+			if name == "-speed" || name == "-verify" {
+				if len(rest) < 2 {
+					err = fmt.Errorf("%s needs a value", name)
+					break
+				}
+				if name == "-speed" {
+					speed = rest[1]
+				} else {
+					verifyFile = rest[1]
+				}
+				rest = rest[2:]
+				continue
+			}
+			var ferr error
+			shot, rest, ferr = parseShotFlags(rest)
+			if ferr != nil {
+				err = ferr
+			}
+			break
+		}
+		if err != nil {
+			break
+		}
+		if speed != "" && speed != "fast" && speed != "natural" {
+			err = fmt.Errorf("-speed must be fast or natural")
+			break
+		}
+		if len(rest) < 1 {
 			err = fmt.Errorf("input-seq needs a JSON array of actions")
 			break
 		}
 		var actions []map[string]any
-		if jerr := json.Unmarshal([]byte(args[1]), &actions); jerr != nil {
+		if jerr := json.Unmarshal([]byte(rest[0]), &actions); jerr != nil {
 			err = fmt.Errorf("input-seq bad JSON: %v", jerr)
 			break
 		}
-		out, err = c.call("POST", "/v1/session", map[string]any{
-			"kind": "input", "actions": actions,
+		if speed != "" {
+			for _, a := range actions {
+				if _, ok := a["speed"]; !ok {
+					a["speed"] = speed
+				}
+			}
+		}
+		payload := map[string]any{"kind": "input", "actions": actions}
+		if verifyFile != "" {
+			payload["verify_screenshot"] = true
+			shot.apply(payload)
+		}
+		out, err = c.call("POST", "/v1/session", payload)
+		if err == nil && verifyFile != "" {
+			if unchanged, _ := out["unchanged"].(bool); unchanged {
+				out["verify_file"] = verifyFile
+				fmt.Fprintln(os.Stderr, "verify frame unchanged (hash match)")
+			} else if encoded, _ := out["image_base64"].(string); encoded != "" {
+				data, derr := base64.StdEncoding.DecodeString(encoded)
+				if derr != nil || len(data) == 0 {
+					err = fmt.Errorf("verify screenshot had no image")
+					break
+				}
+				if werr := os.WriteFile(verifyFile, data, 0o644); werr != nil {
+					err = werr
+					break
+				}
+				out["verify_file"] = verifyFile
+				out["verify_bytes"] = len(data)
+			}
+			delete(out, "image_base64")
+		} else if out != nil {
+			delete(out, "image_base64")
+		}
+	case "voice-list":
+		out, err = c.call("GET", "/v1/voice/inbox", nil)
+	case "voice-wait":
+		seconds, after, afterLatest, perr := parseVoiceWaitArgs(args[1:])
+		if perr != nil {
+			err = perr
+			break
+		}
+		if afterLatest {
+			// Arm at the agent's current seq so old events never
+			// replay (live bug: every re-arm returned seq 1..N and
+			// exited on the old final, listener could not stay
+			// armed). timeout=0 probe: after=+inf matches nothing,
+			// returns current seq instantly (rc5 agent / Android
+			// v0.4.2+). Events published after the snapshot have
+			// seq > snapshot, so nothing new is skipped. Already-
+			// pending finals stay in the inbox: check voice-list
+			// before first arm.
+			probe, perr := c.call("GET", "/v1/voice/wait?after=9223372036854775807&timeout=0", nil)
+			if perr != nil {
+				if isHTTPStatus(perr, 404) {
+					out, err = c.call("GET", "/v1/voice/inbox", nil)
+				} else {
+					err = perr
+				}
+				break
+			}
+			if seq, ok := probe["seq"].(float64); ok {
+				after = int64(seq)
+			}
+		}
+		// Long-poll: held request returns instantly on speaking/
+		// partial/final. Reconnect with seq cursor until deadline.
+		// Output seq is the cursor to persist and pass back as
+		// -after on the next arm (no replay, no gap loss).
+		deadline := time.Now().Add(time.Duration(seconds) * time.Second)
+		for {
+			remain := int(time.Until(deadline).Seconds())
+			if remain < 1 {
+				out = map[string]any{"ok": true, "timeout": true, "events": []any{}, "seq": after}
+				break
+			}
+			wait := remain
+			if wait > 55 {
+				wait = 55
+			}
+			out, err = c.call("GET", fmt.Sprintf("/v1/voice/wait?after=%d&timeout=%d", after, wait), nil)
+			if err != nil {
+				// Only an older agent without /wait (404) may fall
+				// back to inbox. Auth/other errors must surface:
+				// silent fallback masked the rc2 signing bug.
+				if isHTTPStatus(err, 404) {
+					out, err = c.call("GET", "/v1/voice/inbox", nil)
+				}
+				break
+			}
+			if seq, ok := out["seq"].(float64); ok {
+				after = int64(seq)
+			}
+			if ev, _ := out["events"].([]any); len(ev) > 0 {
+				break
+			}
+		}
+	case "voice-ack":
+		if len(args) < 2 {
+			err = fmt.Errorf("voice-ack needs an id from voice-list")
+			break
+		}
+		out, err = c.call("POST", "/v1/voice/ack", map[string]any{"id": args[1]})
+	case "voice-reply":
+		if len(args) < 3 {
+			err = fmt.Errorf("voice-reply needs an id and text: voice-reply <id> <text...>")
+			break
+		}
+		out, err = c.call("POST", "/v1/voice/reply", map[string]any{
+			"id": args[1], "text": strings.Join(args[2:], " "),
 		})
 	default:
 		err = fmt.Errorf("unknown command %q", args[0])
 	}
+	printDecision(out)
 	if out != nil {
 		printJSON(out)
 	}

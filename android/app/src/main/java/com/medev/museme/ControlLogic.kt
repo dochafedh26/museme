@@ -25,6 +25,8 @@ data class InputAction(
     val ms: Int = 0,
     val label: String = "",
     val speed: String = "",
+    /** Optional explicit activity-capsule state (v0.3.1). */
+    val activityState: String = "",
 )
 
 object ControlLogic {
@@ -34,7 +36,7 @@ object ControlLogic {
     const val MAX_COORD = 16384
     const val MAX_TYPE_BYTES = 10000
     const val MAX_WAIT_MS = 10000
-    const val MAX_LABEL_CHARS = 80
+    const val MAX_LABEL_CHARS = ActivityLogic.MAX_LABEL_CHARS
     const val PHYSICAL_PAUSE_MS = 10_000L
 
     /** Keys Android can honour via accessibility global actions / IME. */
@@ -69,6 +71,10 @@ object ControlLogic {
         screenHeight: Int = 0,
     ): String? {
         validateLabel(a.label)?.let { return it }
+        if (!ActivityLogic.isKnownState(a.activityState)) {
+            return "unknown activity state \"${a.activityState}\" " +
+                "(thinking|working|looking|typing|clicking|waiting|paused)"
+        }
         when (a.speed) {
             "", "natural", "fast" -> Unit
             else -> return "invalid speed \"${a.speed}\" (natural|fast)"
@@ -144,17 +150,45 @@ object ControlLogic {
             "wait" -> "input wait ms=${a.ms}"
             else -> "input ${a.type} ${a.x},${a.y}"
         }
-        return if (a.label.isEmpty()) base else "$base label=\"${a.label}\""
+        return if (a.label.isEmpty()) {
+            base
+        } else {
+            "$base ${ActivityLogic.labelAudit(a.label)}"
+        }
     }
 
     /** Screenshot params, Windows parity: 0 means default. */
     fun validateScreenshot(quality: Int, maxWidth: Int): String? = when {
         quality != 0 && quality !in 30..95 -> "quality must be 30-95"
-        maxWidth != 0 && maxWidth !in 640..3840 -> "max_width must be 640-3840"
+        maxWidth != 0 && maxWidth !in 320..3840 -> "max_width must be 320-3840"
         else -> null
     }
 
-    fun screenshotQuality(quality: Int): Int = if (quality == 0) 80 else quality
+    /**
+     * Fast screenshot defaults (v0.4.0): 1280 wide, lower JPEG
+     * quality. Explicit quality/max_width still win (e.g. a
+     * detailed region crop at quality 85).
+     */
+    const val DEFAULT_SCREENSHOT_MAX_WIDTH = 1280
+    const val DEFAULT_SCREENSHOT_QUALITY = 55
+
+    fun screenshotQuality(quality: Int): Int =
+        if (quality == 0) DEFAULT_SCREENSHOT_QUALITY else quality
+
+    fun screenshotMaxWidth(maxWidth: Int): Int =
+        if (maxWidth == 0) DEFAULT_SCREENSHOT_MAX_WIDTH else maxWidth
+
+    /** Fast motion is the work default; "natural" is demo opt-in. */
+    fun isFastMotion(speed: String): Boolean = speed != "natural"
+
+    /** Cursor travel: teleport-ish when fast, smooth when natural. */
+    fun cursorTravelMs(
+        fromX: Int, fromY: Int, toX: Int, toY: Int, speed: String,
+    ): Long = if (isFastMotion(speed)) {
+        0L
+    } else {
+        ActivityLogic.cursorTravelMs(fromX, fromY, toX, toY)
+    }
 
     /** mm:ss countdown for the control pill. */
     fun formatCountdown(remainingMs: Long): String {
@@ -164,33 +198,143 @@ object ControlLogic {
 }
 
 /**
- * Control-session clock state. Pure so expiry / physical-pause
- * behaviour is unit-tested without Android.
+ * Control-session clock + phase state. Pure so expiry, physical
+ * pause and screen-off/lock suspension are unit-tested without
+ * Android.
+ *
+ * v0.3.1: screen off / lock SUSPENDS the session instead of
+ * killing it. The session (and its expiry clock) survives until
+ * expiry; capture is torn down on suspend, so resuming always
+ * needs a fresh MediaProjection system consent (the token is
+ * single-use) after the user unlocks. [isActive] means "session
+ * alive" (active or suspended); [isControllable] is the stricter
+ * "input/screenshot may run right now" check.
  */
 class ControlSessionState {
     @Volatile var expiresAtMs: Long = 0L
         private set
     @Volatile var physicalPauseUntilMs: Long = 0L
         private set
+    @Volatile var phase: SessionPhase = SessionPhase.NONE
+        private set
+    @Volatile var suspendReason: String = ""
+        private set
+    @Volatile var suspendedAtMs: Long = 0L
+        private set
+    @Volatile var projectionReady: Boolean = false
+        private set
 
+    @Synchronized
     fun start(nowMs: Long, minutes: Int) {
         expiresAtMs = nowMs + ControlLogic.normalizeMinutes(minutes) * 60_000L
         physicalPauseUntilMs = 0L
+        phase = SessionPhase.ACTIVE
+        suspendReason = ""
+        suspendedAtMs = 0L
+        projectionReady = true
     }
 
+    @Synchronized
     fun stop() {
         expiresAtMs = 0L
         physicalPauseUntilMs = 0L
+        phase = SessionPhase.NONE
+        suspendReason = ""
+        suspendedAtMs = 0L
+        projectionReady = false
     }
 
-    fun isActive(nowMs: Long): Boolean = expiresAtMs > 0 && nowMs < expiresAtMs
+    /** Session alive (active or suspended), expiry clock running. */
+    fun isActive(nowMs: Long): Boolean =
+        expiresAtMs > 0 && nowMs < expiresAtMs && phase != SessionPhase.NONE
+
+    fun isControllable(nowMs: Long): Boolean =
+        isActive(nowMs) && phase == SessionPhase.ACTIVE && projectionReady
+
+    fun isSuspended(nowMs: Long): Boolean =
+        isActive(nowMs) && phase != SessionPhase.ACTIVE
+
+    /** Resuming always needs a fresh projection consent. */
+    fun needsProjectionConsent(nowMs: Long): Boolean =
+        isActive(nowMs) && !projectionReady &&
+            phase != SessionPhase.AWAITING_ACCESSIBILITY
+
+    fun statusWire(nowMs: Long): String =
+        if (isActive(nowMs)) phase.wire else SessionPhase.NONE.wire
 
     fun remainingMs(nowMs: Long): Long =
         if (isActive(nowMs)) expiresAtMs - nowMs else 0L
 
+    /**
+     * Suspend for [reason] (screen_off|locked|projection_stopped|
+     * accessibility_off). Capture is gone in every case, so
+     * projectionReady drops and resume needs re-consent.
+     * Returns true on a real transition (for audit).
+     */
+    @Synchronized
+    fun suspend(reason: String, nowMs: Long): Boolean {
+        if (!isActive(nowMs)) return false
+        val next = when (reason) {
+            "screen_off" -> SessionPhase.SUSPENDED_SCREEN_OFF
+            "locked" -> SessionPhase.SUSPENDED_LOCKED
+            "accessibility_off" -> SessionPhase.AWAITING_ACCESSIBILITY
+            else -> SessionPhase.AWAITING_PROJECTION
+        }
+        val changed = phase != next || suspendReason != reason
+        phase = next
+        suspendReason = reason
+        if (changed || suspendedAtMs <= 0L) suspendedAtMs = nowMs
+        projectionReady = false
+        physicalPauseUntilMs = 0L
+        return changed
+    }
+
+    /**
+     * Screen came back / user unlocked while suspended: move to
+     * awaiting-projection (or stay awaiting-accessibility).
+     * Returns true when a resume attempt should be launched.
+     */
+    @Synchronized
+    fun onUnlocked(nowMs: Long): Boolean {
+        if (!isActive(nowMs)) return false
+        return when (phase) {
+            SessionPhase.SUSPENDED_SCREEN_OFF,
+            SessionPhase.SUSPENDED_LOCKED -> {
+                phase = SessionPhase.AWAITING_PROJECTION
+                true
+            }
+            SessionPhase.AWAITING_PROJECTION -> true
+            else -> false
+        }
+    }
+
+    /** Screen on but still locked: refine screen_off -> locked. */
+    @Synchronized
+    fun onScreenOnLocked(nowMs: Long): Boolean {
+        if (!isActive(nowMs)) return false
+        if (phase == SessionPhase.SUSPENDED_SCREEN_OFF) {
+            phase = SessionPhase.SUSPENDED_LOCKED
+            suspendReason = "locked"
+            return true
+        }
+        return phase == SessionPhase.SUSPENDED_LOCKED
+    }
+
+    /** Fresh projection attached after re-consent: fully active. */
+    @Synchronized
+    fun markProjectionReady(nowMs: Long): Boolean {
+        if (!isActive(nowMs)) return false
+        phase = SessionPhase.ACTIVE
+        suspendReason = ""
+        suspendedAtMs = 0L
+        projectionReady = true
+        physicalPauseUntilMs = 0L
+        return true
+    }
+
     /** User touched the screen: input pauses, session clock keeps running. */
     fun notePhysicalInput(nowMs: Long) {
-        if (isActive(nowMs)) {
+        if (isControllable(nowMs)) {
             physicalPauseUntilMs = nowMs + ControlLogic.PHYSICAL_PAUSE_MS
         }
     }
@@ -199,7 +343,7 @@ class ControlSessionState {
         (physicalPauseUntilMs - nowMs).coerceAtLeast(0)
 
     fun isPhysicallyPaused(nowMs: Long): Boolean =
-        isActive(nowMs) && physicalPauseRemainingMs(nowMs) > 0
+        isControllable(nowMs) && physicalPauseRemainingMs(nowMs) > 0
 }
 
 /** Grants that gate Tier 2, sampled live from the OS each status call. */
@@ -345,4 +489,85 @@ object PhysicalInputLogic {
         TYPE_GESTURE_DETECTION_START -> "gesture_detection_start"
         else -> "event_$eventType"
     }
+}
+
+
+/** Region crop for screenshots, in screen (input) coordinates. */
+data class ScreenshotRegion(
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
+)
+
+object ScreenshotLogic {
+    /**
+     * Validate a requested crop against the screen size. Returns
+     * the region clamped to the screen, or null + sets [errorOut]
+     * when the request is nonsense (non-positive, fully outside).
+     * A partially-outside region is clamped, not rejected, so a
+     * client working from a slightly stale size still gets pixels.
+     */
+    fun clampRegion(
+        region: ScreenshotRegion,
+        screenWidth: Int,
+        screenHeight: Int,
+        errorOut: Array<String?>,
+    ): ScreenshotRegion? {
+        if (region.width <= 0 || region.height <= 0) {
+            errorOut[0] = "region width/height must be positive"
+            return null
+        }
+        if (region.x < 0 || region.y < 0 ||
+            region.x >= screenWidth || region.y >= screenHeight
+        ) {
+            errorOut[0] =
+                "region origin outside screen ${screenWidth}x$screenHeight"
+            return null
+        }
+        return ScreenshotRegion(
+            x = region.x,
+            y = region.y,
+            width = minOf(region.width, screenWidth - region.x),
+            height = minOf(region.height, screenHeight - region.y),
+        )
+    }
+
+    /**
+     * Unchanged-frame hash over final pixels (post crop/scale).
+     * Dimensions + region are hashed in, so the same pixels at a
+     * different crop never collide with a full-frame hash.
+     */
+    fun frameHash(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        region: ScreenshotRegion?,
+    ): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        val header = "museme-frame-v1 ${width}x$height " +
+            "region=${region?.let { "${it.x},${it.y},${it.width}x${it.height}" } ?: "full"}\n"
+        digest.update(header.toByteArray(Charsets.UTF_8))
+        val row = ByteArray(width * 4)
+        var i = 0
+        while (i < pixels.size) {
+            var j = 0
+            val end = minOf(i + width, pixels.size)
+            while (i < end) {
+                val px = pixels[i]
+                row[j++] = (px ushr 24).toByte()
+                row[j++] = (px ushr 16).toByte()
+                row[j++] = (px ushr 8).toByte()
+                row[j++] = px.toByte()
+                i++
+            }
+            digest.update(row, 0, j)
+        }
+        return Proto.hex(digest.digest())
+    }
+
+    /** Client sent a hash it already has: skip re-sending pixels. */
+    fun isUnchanged(frameHash: String, knownHash: String?): Boolean =
+        !knownHash.isNullOrEmpty() &&
+            knownHash.equals(frameHash, ignoreCase = true)
 }

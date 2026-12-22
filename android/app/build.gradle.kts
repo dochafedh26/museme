@@ -11,8 +11,8 @@ android {
         applicationId = "com.medev.museme"
         minSdk = 30
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.2.4"
+        versionCode = 16
+        versionName = "0.4.3"
     }
 
     buildTypes {

@@ -39,7 +39,11 @@ import javax.net.ssl.SSLSocket
  *   POST /v1/session       signed, kind=launch|clipboard_write (consent),
  *                          control_start (consent + MediaProjection dialog),
  *                          control_stop (no consent, works while paused),
- *                          screenshot|input|ui_tree (active session only)
+ *                          control_resume (fresh capture consent after
+ *                          screen-off/lock suspension),
+ *                          activity|activity_update (capsule state/label),
+ *                          screenshot|input|ui_tree (controllable session
+ *                          only; suspended answers retryable 409)
  */
 class AgentServer(
     private val ctx: Context,
@@ -100,6 +104,7 @@ class AgentServer(
     private data class Request(
         val method: String,
         val path: String,
+        val query: Map<String, String> = emptyMap(),
         val headers: Map<String, String>,
         val body: ByteArray,
         val remote: String,
@@ -109,6 +114,125 @@ class AgentServer(
 
     private fun error(status: Int, message: String): Response =
         Response(status, JSONObject().put("ok", false).put("error", message))
+
+    /**
+     * Client result types (v0.4.0): every consent-gated response
+     * carries consent_result (approved_once|approved_by_rule|
+     * denied_once|denied_always|snoozed) so Muse stops re-asking
+     * blocked things and retries snoozed things later, not now.
+     * result_type is the same value under the other spelling.
+     */
+    private fun consentFields(json: JSONObject, outcome: ConsentManager.Outcome): JSONObject {
+        json.put("consent_result", outcome.resultType)
+            .put("result_type", outcome.resultType)
+        outcome.ruleId?.let { json.put("rule_id", it) }
+        if (outcome.resultType == ConsentResult.SNOOZED) {
+            json.put("retryable", true)
+            if (outcome.snoozedUntilMs > 0) {
+                json.put("snoozed_until", Proto.rfc3339(outcome.snoozedUntilMs))
+                json.put(
+                    "retry_after_sec",
+                    ((outcome.snoozedUntilMs - System.currentTimeMillis()) / 1000)
+                        .coerceAtLeast(0),
+                )
+            }
+            json.put(
+                "retry_hint",
+                "the user asked to be asked later; do not retry now",
+            )
+        }
+        if (outcome.resultType == ConsentResult.DENIED_ALWAYS) {
+            json.put("retryable", false)
+            json.put(
+                "retry_hint",
+                "denied always for this exact thing; do not re-ask " +
+                    "unless the user revokes the rule in Approval rules",
+            )
+        }
+        return json
+    }
+
+    private fun consentError(
+        status: Int,
+        message: String,
+        outcome: ConsentManager.Outcome,
+    ): Response = Response(
+        status,
+        consentFields(
+            JSONObject().put("ok", false).put("error", message), outcome,
+        ),
+    )
+
+    /** Activity capsule snapshot as JSON (state/label/elapsed/cursor). */
+    private fun activityJson(): JSONObject {
+        val snap = ControlManager.activity.snapshot
+        val now = System.currentTimeMillis()
+        return JSONObject()
+            .put("state", snap.state.wire)
+            .put("label", snap.label)
+            .put("elapsed_sec", snap.elapsedSec(now))
+            .put("x", snap.cursorX)
+            .put("y", snap.cursorY)
+    }
+
+    /** Session status fields shared by status/errors/responses. */
+    private fun controlFields(json: JSONObject): JSONObject {
+        val now = System.currentTimeMillis()
+        val alive = ControlManager.isActive(now)
+        return json
+            .put("control_active", alive)
+            .put("control_status", ControlManager.statusWire(now))
+            .put("control_suspended", ControlManager.isSuspended(now))
+            .put("control_suspend_reason", ControlManager.state.suspendReason)
+            .put(
+                "control_suspended_at",
+                if (ControlManager.state.suspendedAtMs > 0) {
+                    Proto.rfc3339(ControlManager.state.suspendedAtMs)
+                } else {
+                    ""
+                },
+            )
+            .put("control_projection_ready", ControlManager.state.projectionReady)
+            .put(
+                "control_needs_projection_consent",
+                ControlManager.state.needsProjectionConsent(now),
+            )
+            .put(
+                "control_physically_paused",
+                ControlManager.state.isPhysicallyPaused(now),
+            )
+            .put("screen_interactive", ControlManager.screenInteractive(ctx))
+            .put("screen_locked", ControlManager.isLocked(ctx))
+            .put("activity", activityJson())
+    }
+
+    /** Suspended/locked gate error: clear, structured, retryable. */
+    private fun suspendedError(message: String): Response {
+        val alive = ControlManager.isActive()
+        val json = controlFields(
+            JSONObject().put("ok", false).put("error", message),
+        )
+            .put("retryable", alive)
+            .put(
+                "retry_hint",
+                if (alive) {
+                    "wake/unlock the phone, approve screen capture " +
+                        "to resume, then retry"
+                } else {
+                    "start a new control session first"
+                },
+            )
+        return Response(if (alive) 409 else 403, json)
+    }
+
+    /** First non-empty of several activity field spellings. */
+    private fun activityField(json: JSONObject, vararg names: String): String {
+        for (name in names) {
+            val value = json.optString(name, "")
+            if (value.isNotEmpty()) return value
+        }
+        return ""
+    }
 
     private fun handleConnection(socket: Socket) {
         var stage = "handshake"
@@ -176,7 +300,22 @@ class AgentServer(
             throw IllegalArgumentException("bad request line")
         }
         val method = parts[0].uppercase()
+        // Path is the signed canonical path (query stripped,
+        // Go CanonicalPath parity); query kept for voice/wait.
         val path = parts[1].substringBefore('?')
+        val query = parts[1].substringAfter('?', "")
+            .split('&')
+            .filter { it.isNotEmpty() }
+            .associate {
+                val k = it.substringBefore('=')
+                val v = it.substringAfter('=', "")
+                try {
+                    java.net.URLDecoder.decode(k, "UTF-8") to
+                        java.net.URLDecoder.decode(v, "UTF-8")
+                } catch (e: Exception) {
+                    k to v
+                }
+            }
         val headers = HashMap<String, String>()
         var headerBytes = 0
         while (true) {
@@ -203,7 +342,7 @@ class AgentServer(
         }
         val body = reader.readFully(contentLength)
         val remote = socket.remoteSocketAddress?.toString() ?: "unknown"
-        return Request(method, path, headers, body, remote)
+        return Request(method, path, query, headers, body, remote)
     }
 
     private fun writeResponse(out: OutputStream, response: Response) {
@@ -252,6 +391,44 @@ class AgentServer(
                 // Pause gate is inside handleSession: control_stop
                 // must work while paused (Windows parity).
                 "/v1/session" -> authed(req, allowPaused = true) { handleSession(req) }
+                // Free-form voice inbox (v0.4.0). Signed like every
+                // client endpoint; pause blocks it (status still
+                // reports pending_voice so Muse knows to wait).
+                "/v1/voice/inbox" ->
+                    authed(req, allowPaused = false) { handleVoiceInbox(req) }
+                "/v1/voice/ack" ->
+                    authed(req, allowPaused = false) { handleVoiceAck(req) }
+                "/v1/voice/reply" ->
+                    authed(req, allowPaused = false) { handleVoiceReply(req) }
+                "/v1/voice/replies" ->
+                    authed(req, allowPaused = false) { handleVoiceReplies(req) }
+                "/v1/voice/delivered" ->
+                    authed(req, allowPaused = false) { handleVoiceDelivered(req) }
+                "/v1/voice/cancel" ->
+                    authed(req, allowPaused = false) { handleVoiceCancel(req) }
+                // Realtime voice session (v0.4.1): speaking alert,
+                // partial chunks, final, cancel, heartbeat. Signed;
+                // pause blocks them, but status (allowPaused) still
+                // reports speaking_alert + the session object.
+                "/v1/voice/session" ->
+                    authed(req, allowPaused = false) { handleVoiceSessionGet(req) }
+                "/v1/voice/session/start" ->
+                    authed(req, allowPaused = false) { handleVoiceSessionStart(req) }
+                "/v1/voice/session/partial" ->
+                    authed(req, allowPaused = false) { handleVoiceSessionPartial(req) }
+                "/v1/voice/session/final" ->
+                    authed(req, allowPaused = false) { handleVoiceSessionFinal(req) }
+                "/v1/voice/session/cancel" ->
+                    authed(req, allowPaused = false) { handleVoiceSessionCancel(req) }
+                "/v1/voice/session/heartbeat" ->
+                    authed(req, allowPaused = false) { handleVoiceSessionHeartbeat(req) }
+                // Long-poll event stream (v0.4.2, Windows parity):
+                // held request wakes instantly on speaking /
+                // partial / final / cancelled. allowPaused like
+                // status + Go agent: Muse must hear the alert
+                // even while paused (voice never approves).
+                "/v1/voice/wait" ->
+                    authed(req, allowPaused = true) { handleVoiceWait(req) }
                 else -> error(404, "unknown endpoint")
             }
         } catch (e: SafFiles.SafException) {
@@ -356,21 +533,36 @@ class AgentServer(
             if (replacing) append("\n\nThis replaces the currently paired Muse.")
         }
         audit.log("pair_request", "key_fp=$keyFingerprint", "waiting for on-device confirmation")
-        val outcome = ConsentManager.request(ctx, "Pair a Muse", detail)
+        val outcome = ConsentManager.request(
+            ctx, "Pair a Muse", detail,
+            target = RuleTarget.neverRemember(
+                ApprovalCategories.PAIRING, "Pair a Muse",
+            ),
+        )
         if (!outcome.approved) {
             val reason = if (outcome.timedOut) {
                 "confirmation timed out (denied)"
             } else {
-                "denied on the phone"
+                "denied on the phone (${outcome.resultType})"
             }
             audit.log("pair", "key_fp=$keyFingerprint", reason)
-            return error(
-                403,
+            return consentError(
+                if (outcome.timedOut) 504 else 403,
                 if (outcome.timedOut) {
                     "pairing confirmation timed out on the phone"
                 } else {
                     "pairing denied on the phone"
                 },
+                outcome,
+            )
+        }
+        // A newly paired Muse never inherits remembered approvals
+        // granted to a previous one.
+        val clearedRules = ApprovalRuleStore.revokeAll(ctx)
+        if (clearedRules > 0) {
+            audit.log(
+                "approval_rules", "pairing",
+                "cleared $clearedRules rule(s) for new pairing",
             )
         }
         Prefs.setClientPublicKey(ctx, publicKey)
@@ -384,7 +576,9 @@ class AgentServer(
                 .put("platform", "android")
                 .put("roots", rootsJson())
                 .put("version", Proto.VERSION)
-                .put("client_key_fingerprint", keyFingerprint),
+                .put("client_key_fingerprint", keyFingerprint)
+                .put("consent_result", outcome.resultType)
+                .put("result_type", outcome.resultType),
         )
     }
 
@@ -492,6 +686,50 @@ class AgentServer(
                     0
                 },
             )
+        controlFields(out)
+        val rules = ApprovalRuleStore.summary(ctx)
+        out.put(
+            "approval_rules",
+            JSONObject()
+                .put("count", rules.count)
+                .put("session_count", rules.sessionCount)
+                .put("always_count", rules.alwaysCount)
+                .put("deny_count", rules.denyCount)
+                .put("snoozed_count", rules.snoozedCount)
+                .put(
+                    "last_used_at",
+                    if (rules.lastUsedAtMs > 0) {
+                        Proto.rfc3339(rules.lastUsedAtMs)
+                    } else {
+                        ""
+                    },
+                ),
+        )
+        out.put("pending_voice", VoiceInbox.pendingCount(ctx))
+            .put("voice_working", VoiceInbox.workingCount(ctx))
+            .put("voice_replies", VoiceInbox.repliesCount(ctx))
+        // Realtime speaking alert (v0.4.1): status works while
+        // paused, so Muse sees the alert + latest partial even
+        // then. Signed client only; audio never leaves the phone.
+        val voiceSession = VoiceRealtime.latest(ctx)
+        out.put("speaking_alert", voiceSession?.speaking == true)
+            .put("voice_speaking", voiceSession?.speaking == true)
+            .put(
+                "voice_session_state",
+                voiceSession?.state?.wire ?: "",
+            )
+            .put("rules_count", rules.count)
+            .put(
+                "rules_last_used_at",
+                if (rules.lastUsedAtMs > 0) {
+                    Proto.rfc3339(rules.lastUsedAtMs)
+                } else {
+                    ""
+                },
+            )
+        if (voiceSession != null) {
+            out.put("voice_session", voiceSession.toJson())
+        }
         Prefs.clientKeyFingerprint(ctx)?.let { out.put("client_key_fingerprint", it) }
         return Response(200, out)
     }
@@ -599,9 +837,27 @@ class AgentServer(
             "clipboard_write" -> handleClipboardWrite(json)
             "control_start" -> handleControlStart(json)
             "control_stop" -> handleControlStop()
+            "control_resume", "resume" -> handleControlResume()
+            "activity", "activity_update", "control_activity" ->
+                handleActivity(json)
             "screenshot" -> handleScreenshot(json)
             "input" -> handleInput(json)
-            "ui_tree" -> handleUiTree()
+            "ui_tree" -> handleUiTree(json)
+            // Voice inbox also as session kinds, for clients that
+            // only speak /v1/session (same handlers, same JSON).
+            "voice_inbox" -> voiceInboxListResponse()
+            "voice_ack" -> voiceAckResponse(json)
+            "voice_reply" -> voiceReplyResponse(json)
+            "voice_replies" -> voiceRepliesResponse()
+            "voice_delivered" -> voiceDeliveredResponse(json)
+            "voice_cancel" -> voiceCancelResponse(json)
+            // Realtime voice session kinds (v0.4.1), same handlers.
+            "voice_session" -> voiceSessionGetResponse()
+            "voice_session_start" -> voiceSessionStartResponse(json)
+            "voice_session_partial" -> voiceSessionPartialResponse(json)
+            "voice_session_final" -> voiceSessionFinalResponse(json)
+            "voice_session_cancel" -> voiceSessionCancelResponse(json)
+            "voice_session_heartbeat" -> voiceSessionHeartbeatResponse(json)
             else -> error(400, "unknown session kind $kind")
         }
     }
@@ -619,11 +875,11 @@ class AgentServer(
                 "session", "control_start minutes=$minutes",
                 "denied: session already active",
             )
-            return error(
-                409,
-                "a control session is already active until " +
+            return suspendedError(
+                "a control session is already " +
+                    "${ControlManager.statusWire()} until " +
                     Proto.rfc3339(ControlManager.state.expiresAtMs) +
-                    "; control-stop first",
+                    "; control-resume or control-stop first",
             )
         }
         if (ControlManager.isLocked(ctx)) {
@@ -648,9 +904,15 @@ class AgentServer(
                 "for $minutes minutes.\n\n" +
                 "A red frame and Stop button stay on screen the whole " +
                 "time. Touching the screen pauses Muse's input. " +
-                "Next, Android will ask you to allow screen capture " +
-                "for this session.",
+                "The screen stays on during the session (battery " +
+                "use); if you turn it off or lock the phone, the " +
+                "session suspends and resumes after you unlock and " +
+                "approve screen capture again. Next, Android will " +
+                "ask you to allow screen capture for this session.",
             approvedAction = { ProjectionConsentActivity.launch(ctx) },
+            target = RuleTarget.neverRemember(
+                ApprovalCategories.CONTROL_START, "Start screen control",
+            ),
         )
         if (!outcome.approved || outcome.actionError != null) {
             ProjectionGate.cancel(gate)
@@ -663,9 +925,12 @@ class AgentServer(
             return when {
                 outcome.actionError != null ->
                     error(500, "control start failed: ${outcome.actionError}")
-                outcome.timedOut ->
-                    error(504, "control confirmation timed out on the phone")
-                else -> error(403, "screen control denied on the phone")
+                outcome.timedOut -> consentError(
+                    504, "control confirmation timed out on the phone", outcome,
+                )
+                else -> consentError(
+                    403, "screen control denied on the phone", outcome,
+                )
             }
         }
         val decided = gate.latch.await(120, TimeUnit.SECONDS)
@@ -702,9 +967,11 @@ class AgentServer(
         val (screenW, screenH) = ControlManager.screenSize(ctx)
         return Response(
             200,
-            JSONObject()
-                .put("ok", true)
-                .put("kind", "control_start")
+            controlFields(
+                JSONObject()
+                    .put("ok", true)
+                    .put("kind", "control_start"),
+            )
                 .put("control_active", true)
                 .put(
                     "control_expires_at",
@@ -712,7 +979,9 @@ class AgentServer(
                 )
                 .put("minutes", minutes)
                 .put("screen_width", screenW)
-                .put("screen_height", screenH),
+                .put("screen_height", screenH)
+                .put("consent_result", outcome.resultType)
+                .put("result_type", outcome.resultType),
         )
     }
 
@@ -722,24 +991,156 @@ class AgentServer(
         audit.log("session", "control_stop", "ok")
         return Response(
             200,
-            JSONObject()
-                .put("ok", true)
-                .put("kind", "control_stop")
-                .put("control_active", false),
+            controlFields(
+                JSONObject()
+                    .put("ok", true)
+                    .put("kind", "control_stop"),
+            ),
         )
     }
 
     /** Shared gate for screenshot/input/ui_tree. Null = proceed. */
     private fun controlGate(kind: String): Response? {
-        if (!ControlManager.isActive()) {
-            audit.log("session", kind, "denied: no active control session")
-            return error(403, "no active control session")
+        ControlManager.expireIfDue(ctx)
+        if (ControlManager.isActive() && !Prefs.isControlEnabled(ctx)) {
+            ControlManager.stop(ctx, "master switch turned off")
         }
-        if (ControlManager.isLocked(ctx)) {
-            audit.log("session", kind, "denied: screen locked")
-            return error(403, "screen is locked; no control while locked")
+        val gate = ControlManager.gateError(ctx) ?: return null
+        audit.log(
+            "session", kind,
+            "denied: ${ControlManager.statusWire()} " +
+                "reason=${ControlManager.state.suspendReason}",
+        )
+        return suspendedError(gate)
+    }
+
+    /**
+     * Explicit activity-capsule update. Accepted while the session
+     * is alive (even suspended — Thinking updates queue up for the
+     * resume), never controls anything by itself.
+     */
+    private fun handleActivity(json: JSONObject): Response {
+        if (json.optBoolean("activity_clear", false)) {
+            ControlManager.clearActivity(ctx)
+            return Response(
+                200,
+                controlFields(
+                    JSONObject().put("ok", true).put("kind", "activity"),
+                ),
+            )
         }
-        return null
+        val stateRaw = activityField(json, "state", "activity_state")
+        val label = activityField(json, "label", "activity_label", "task_label")
+        ActivityLogic.validateUpdate(stateRaw, label)?.let {
+            audit.log("session", "activity", "denied: $it")
+            return error(400, it)
+        }
+        val hasX = json.has("x")
+        val hasY = json.has("y")
+        if (hasX != hasY) return error(400, "activity x and y go together")
+        val x = if (hasX) json.optInt("x", -1) else null
+        val y = if (hasY) json.optInt("y", -1) else null
+        if (x != null && y != null) {
+            val (screenW, screenH) = ControlManager.screenSize(ctx)
+            if (x !in 0 until screenW || y !in 0 until screenH) {
+                return error(400, "activity coords outside screen ${screenW}x$screenH")
+            }
+        }
+        if (ControlManager.isActive() && !Prefs.isControlEnabled(ctx)) {
+            ControlManager.stop(ctx, "master switch turned off")
+        }
+        if (!ControlManager.isActive() || ControlManager.expireIfDue(ctx)) {
+            audit.log("session", "activity", "denied: no active control session")
+            return suspendedError("no active control session")
+        }
+        ControlManager.updateActivityExplicit(ctx, stateRaw, label, x, y)
+        return Response(
+            200,
+            controlFields(
+                JSONObject().put("ok", true).put("kind", "activity"),
+            ),
+        )
+    }
+
+    /**
+     * Resume a suspended session: restore overlay and request the
+     * fresh MediaProjection consent, waiting for the user's tap
+     * (like control_start). Locked/screen-off answers retryable.
+     */
+    private fun handleControlResume(): Response {
+        if (!ControlManager.isActive() || ControlManager.expireIfDue(ctx)) {
+            audit.log("session", "control_resume", "denied: no session")
+            return suspendedError("no active control session")
+        }
+        if (ControlManager.isControllable()) {
+            return Response(
+                200,
+                controlFields(
+                    JSONObject().put("ok", true).put("kind", "control_resume"),
+                ),
+            )
+        }
+        val failure = ControlManager.requestResume(ctx, "client")
+        if (failure != null) {
+            audit.log(
+                "session", "control_resume",
+                "denied: ${ControlManager.statusWire()} $failure",
+            )
+            return suspendedError(failure)
+        }
+        // Wait for the user to decide the capture dialog (or for
+        // accessibility to come back), bounded like consent.
+        val deadline = System.currentTimeMillis() + 115_000
+        while (System.currentTimeMillis() < deadline) {
+            if (ControlManager.isControllable()) {
+                audit.log("session", "control_resume", "ok")
+                return Response(
+                    200,
+                    controlFields(
+                        JSONObject()
+                            .put("ok", true)
+                            .put("kind", "control_resume"),
+                    ),
+                )
+            }
+            if (!ControlManager.isActive()) {
+                return suspendedError("control session ended while resuming")
+            }
+            if (ControlManager.state.phase ==
+                SessionPhase.AWAITING_ACCESSIBILITY
+            ) {
+                return suspendedError(
+                    "control session suspended (accessibility_off): " +
+                        "re-enable the MuseME accessibility service, " +
+                        "then retry",
+                )
+            }
+            if (ControlManager.state.phase ==
+                SessionPhase.AWAITING_PROJECTION &&
+                ProjectionGate.pending == null
+            ) {
+                // Dialog decided without a projection: denied.
+                audit.log("session", "control_resume", "denied on the phone")
+                return suspendedError(
+                    "screen-capture consent denied on the phone; " +
+                        "tap Resume on the pill or retry control-resume",
+                )
+            }
+            Thread.sleep(250)
+        }
+        audit.log("session", "control_resume", "timed out")
+        return Response(
+            504,
+            controlFields(
+                JSONObject()
+                    .put("ok", false)
+                    .put(
+                        "error",
+                        "resume timed out waiting for screen-capture " +
+                            "consent on the phone; retry",
+                    ),
+            ).put("retryable", true),
+        )
     }
 
     private fun physicalPauseGate(kind: String): Response? {
@@ -757,45 +1158,128 @@ class AgentServer(
         )
     }
 
+    /** Region crop from {region:{x,y,width,height}} or flat fields. */
+    private fun parseRegion(json: JSONObject): ScreenshotRegion? {
+        val region = json.optJSONObject("region")
+        return if (region != null) {
+            ScreenshotRegion(
+                x = region.optInt("x", 0),
+                y = region.optInt("y", 0),
+                width = region.optInt("width", region.optInt("w", 0)),
+                height = region.optInt("height", region.optInt("h", 0)),
+            )
+        } else if (json.has("region_x") || json.has("crop_x")) {
+            ScreenshotRegion(
+                x = json.optInt("region_x", json.optInt("crop_x", 0)),
+                y = json.optInt("region_y", json.optInt("crop_y", 0)),
+                width = json.optInt("region_width", json.optInt("crop_width", 0)),
+                height = json.optInt(
+                    "region_height", json.optInt("crop_height", 0),
+                ),
+            )
+        } else {
+            null
+        }
+    }
+
+    private fun screenshotJson(
+        shot: ControlManager.Screenshot,
+        knownHash: String?,
+    ): JSONObject {
+        val unchanged = ScreenshotLogic.isUnchanged(shot.frameHash, knownHash)
+        val scale = if (shot.screenWidth > 0) {
+            shot.width.toDouble() / shot.screenWidth
+        } else {
+            1.0
+        }
+        val out = JSONObject()
+            .put("ok", true)
+            .put("kind", "screenshot")
+            // Unchanged frame: pixels are not re-sent; the client
+            // already has this exact frame_hash.
+            .put(
+                "image_base64",
+                if (unchanged) "" else Base64.getEncoder().encodeToString(shot.jpeg),
+            )
+            .put("unchanged", unchanged)
+            .put("frame_hash", shot.frameHash)
+            .put("width", shot.width)
+            .put("height", shot.height)
+            .put("screen_width", shot.screenWidth)
+            .put("screen_height", shot.screenHeight)
+            .put("scale", scale)
+            .put("quality", shot.quality)
+            .put("bytes", if (unchanged) 0 else shot.jpeg.size)
+            .put("duration_ms", shot.durationMs)
+        shot.region?.let { region ->
+            out.put(
+                "region",
+                JSONObject()
+                    .put("x", region.x).put("y", region.y)
+                    .put("width", region.width).put("height", region.height),
+            )
+        }
+        return out
+    }
+
+    private fun knownFrameHash(json: JSONObject): String =
+        activityField(
+            json, "if_none_match", "known_frame_hash", "previous_frame_hash",
+        )
+
     private fun handleScreenshot(json: JSONObject): Response {
         val quality = json.optInt("quality", 0)
         val maxWidth = json.optInt("max_width", 0)
         ControlLogic.validateScreenshot(quality, maxWidth)?.let {
             return error(400, it)
         }
+        val region = parseRegion(json)
+        if (region != null && (region.width <= 0 || region.height <= 0)) {
+            return error(400, "region width/height must be positive")
+        }
+        val activityState = activityField(json, "state", "activity_state")
+        val activityLabel =
+            activityField(json, "label", "activity_label", "task_label")
+        if (activityState.isNotEmpty() || activityLabel.isNotEmpty()) {
+            ActivityLogic.validateUpdate(activityState, activityLabel)?.let {
+                return error(400, it)
+            }
+        }
         controlGate("screenshot")?.let { return it }
         // Screenshot stays allowed during physical-input pause
         // (Windows parity: looking is fine, touching is paused).
+        // Capsule derives Looking unless explicit state/label came.
+        // Fast defaults (v0.4.0): 1280 wide, quality 55, optional
+        // region crop, unchanged-frame hash.
         val errorOut = arrayOfNulls<String>(1)
-        val shot = ControlManager.screenshot(ctx, quality, maxWidth, errorOut)
+        val shot = ControlManager.screenshot(
+            ctx, quality, maxWidth, errorOut, activityLabel, activityState,
+            region,
+        )
         if (shot == null) {
             val message = errorOut[0] ?: "screenshot failed"
             audit.log("session", "screenshot", "error: $message")
-            return error(500, message)
+            return if (ControlManager.isSuspended()) {
+                suspendedError(message)
+            } else {
+                error(500, message)
+            }
         }
-        // Dimensions only — screenshot content is never audited/stored.
+        val knownHash = knownFrameHash(json)
+        val unchanged = ScreenshotLogic.isUnchanged(shot.frameHash, knownHash)
+        // Dimensions/timing only — screenshot content and the frame
+        // hash of screen content are never audited/stored.
         audit.log(
             "session", "screenshot",
             "ok ${shot.width}x${shot.height} " +
-                "screen=${shot.screenWidth}x${shot.screenHeight}",
+                "screen=${shot.screenWidth}x${shot.screenHeight} " +
+                "quality=${shot.quality} bytes=${shot.jpeg.size} " +
+                "unchanged=$unchanged ms=${shot.durationMs}" +
+                (shot.region?.let {
+                    " region=${it.x},${it.y},${it.width}x${it.height}"
+                } ?: ""),
         )
-        val scale = if (shot.screenWidth > 0) {
-            shot.width.toDouble() / shot.screenWidth
-        } else {
-            1.0
-        }
-        return Response(
-            200,
-            JSONObject()
-                .put("ok", true)
-                .put("kind", "screenshot")
-                .put("image_base64", Base64.getEncoder().encodeToString(shot.jpeg))
-                .put("width", shot.width)
-                .put("height", shot.height)
-                .put("screen_width", shot.screenWidth)
-                .put("screen_height", shot.screenHeight)
-                .put("scale", scale),
-        )
+        return Response(200, screenshotJson(shot, knownHash))
     }
 
     private fun parseAction(json: JSONObject): InputAction = InputAction(
@@ -810,8 +1294,9 @@ class AgentServer(
         text = json.optString("text", ""),
         combo = json.optString("combo", ""),
         ms = json.optInt("ms", 0),
-        label = json.optString("label", ""),
+        label = activityField(json, "label", "activity_label", "task_label"),
         speed = json.optString("speed", ""),
+        activityState = activityField(json, "state", "activity_state"),
     )
 
     private fun handleInput(json: JSONObject): Response {
@@ -831,6 +1316,14 @@ class AgentServer(
                 ?: return error(400, "missing action")
             actions.add(parseAction(single))
         }
+        val batchLabel =
+            activityField(json, "label", "activity_label", "task_label")
+        val batchState = activityField(json, "state", "activity_state")
+        if (batchState.isNotEmpty() || batchLabel.isNotEmpty()) {
+            ActivityLogic.validateUpdate(batchState, batchLabel)?.let {
+                return error(400, it)
+            }
+        }
         // Validate everything before executing anything (Windows parity).
         val (screenW, screenH) = ControlManager.screenSize(ctx)
         for (action in actions) {
@@ -843,26 +1336,28 @@ class AgentServer(
             }
         }
         controlGate("input")?.let { return it }
+        // Batch in one request (v0.4.0 speed): click+type+Enter+
+        // wait with no screenshot between; optional single verify
+        // screenshot at the end of the same response.
+        val batchStartedNs = System.nanoTime()
+        val actionTimings = JSONArray()
         for ((index, action) in actions.withIndex()) {
-            // Re-check per action: expiry/lock/pause can land mid-batch.
-            if (!ControlManager.isActive()) {
+            val actionStartedNs = System.nanoTime()
+            // Re-check per action: expiry/screen-off/lock/pause can
+            // land mid-batch; suspended answers retryable, and the
+            // remaining actions are NOT executed after resume.
+            ControlManager.expireIfDue(ctx)
+            ControlManager.gateError(ctx)?.let { gate ->
                 audit.log(
                     "session", ControlLogic.auditDetail(action),
-                    "denied: session ended mid-batch",
+                    "denied mid-batch: ${ControlManager.statusWire()}",
                 )
-                return error(403, "control session ended during input batch")
-            }
-            if (ControlManager.isLocked(ctx)) {
-                audit.log(
-                    "session", ControlLogic.auditDetail(action),
-                    "denied: screen locked",
-                )
-                return error(403, "screen is locked; no control while locked")
+                return suspendedError(gate)
             }
             if (action.type != "wait" && action.type != "move") {
                 physicalPauseGate("input")?.let { return it }
             }
-            val failure = ControlManager.execute(ctx, action)
+            val failure = ControlManager.execute(ctx, action, batchLabel, batchState)
             if (failure != null) {
                 audit.log(
                     "session", ControlLogic.auditDetail(action),
@@ -878,24 +1373,111 @@ class AgentServer(
                     },
                 )
             }
-            audit.log("session", ControlLogic.auditDetail(action), "ok")
+            val actionMs = (System.nanoTime() - actionStartedNs) / 1_000_000
+            actionTimings.put(
+                JSONObject()
+                    .put("index", index)
+                    .put("type", action.type)
+                    .put("duration_ms", actionMs),
+            )
+            audit.log(
+                "session", ControlLogic.auditDetail(action),
+                "ok ms=$actionMs",
+            )
         }
-        return Response(
-            200,
+        val batchMs = (System.nanoTime() - batchStartedNs) / 1_000_000
+        if (actions.size > 1) {
+            audit.log(
+                "session", "input_batch actions=${actions.size}",
+                "ok ms=$batchMs",
+            )
+        }
+        val out = controlFields(
             JSONObject()
                 .put("ok", true)
                 .put("kind", "input")
-                .put("actions", actions.size),
+                .put("actions", actions.size)
+                .put("duration_ms", batchMs)
+                .put("action_timings", actionTimings),
         )
+        // Verify once at the end, in the same request/response.
+        val verify = json.optJSONObject("verify")
+        val wantVerify = json.optBoolean("verify_screenshot", false) ||
+            verify != null
+        if (wantVerify) {
+            val verifyJson = verify ?: JSONObject()
+            val vQuality = verifyJson.optInt(
+                "quality", json.optInt("verify_quality", 0),
+            )
+            val vMaxWidth = verifyJson.optInt(
+                "max_width", json.optInt("verify_max_width", 0),
+            )
+            val vRegion = parseRegion(verifyJson) ?: parseRegion(json)
+            val vKnown = knownFrameHash(verifyJson).ifEmpty {
+                knownFrameHash(json)
+            }
+            val validation = ControlLogic.validateScreenshot(vQuality, vMaxWidth)
+            if (validation != null) {
+                out.put("verify_error", validation)
+            } else {
+                val errorOut = arrayOfNulls<String>(1)
+                val shot = ControlManager.screenshot(
+                    ctx, vQuality, vMaxWidth, errorOut,
+                    region = vRegion,
+                )
+                if (shot == null) {
+                    // Actions already ran; a failed verify does not
+                    // retroactively fail the batch.
+                    out.put(
+                        "verify_error",
+                        errorOut[0] ?: "verify screenshot failed",
+                    )
+                    audit.log(
+                        "session", "input_verify",
+                        "error: ${errorOut[0] ?: "screenshot failed"}",
+                    )
+                } else {
+                    val unchanged = ScreenshotLogic.isUnchanged(
+                        shot.frameHash, vKnown,
+                    )
+                    audit.log(
+                        "session", "input_verify",
+                        "ok ${shot.width}x${shot.height} " +
+                            "unchanged=$unchanged ms=${shot.durationMs}",
+                    )
+                    out.put("verify_screenshot", screenshotJson(shot, vKnown))
+                }
+            }
+        }
+        ControlManager.activityThinking()
+        return Response(200, out)
     }
 
-    private fun handleUiTree(): Response {
+    private fun handleUiTree(json: JSONObject): Response {
+        val activityState = activityField(json, "state", "activity_state")
+        val activityLabel =
+            activityField(json, "label", "activity_label", "task_label")
+        if (activityState.isNotEmpty() || activityLabel.isNotEmpty()) {
+            ActivityLogic.validateUpdate(activityState, activityLabel)?.let {
+                return error(400, it)
+            }
+        }
         controlGate("ui_tree")?.let { return it }
         // UI-tree read also stays allowed during the pause.
         val a11y = MuseAccessibilityService.instance
-            ?: return error(403, "accessibility service not enabled")
+            ?: return suspendedError(
+                "control session suspended (accessibility_off): " +
+                    "re-enable the MuseME accessibility service, then retry",
+            )
+        ControlManager.setDerivedActivity(
+            ActivityLogic.normalizeState(activityState) ?: ActivityState.LOOKING,
+            activityLabel.ifEmpty { null },
+        )
+        val treeStartedNs = System.nanoTime()
         val tree = a11y.uiTree()
-            ?: return error(500, "no active window to read")
+        val treeMs = (System.nanoTime() - treeStartedNs) / 1_000_000
+        ControlManager.activityThinking()
+        if (tree == null) return error(500, "no active window to read")
         val nodes = JSONArray()
         for (node in tree.nodes) {
             val item = JSONObject()
@@ -922,7 +1504,7 @@ class AgentServer(
         // Node count only — screen text is never audited.
         audit.log(
             "session", "ui_tree package=${tree.packageName}",
-            "ok ${tree.nodes.size} nodes truncated=${tree.truncated}",
+            "ok ${tree.nodes.size} nodes truncated=${tree.truncated} ms=$treeMs",
         )
         return Response(
             200,
@@ -933,7 +1515,487 @@ class AgentServer(
                 .put("screen_width", screenW)
                 .put("screen_height", screenH)
                 .put("truncated", tree.truncated)
+                .put("duration_ms", treeMs)
                 .put("nodes", nodes),
+        )
+    }
+
+    // --- Free-form voice inbox (v0.4.0, exact Windows protocol) --
+    //   POST /v1/voice/inbox (device) {transcript, language?,
+    //        confidence?, source?} -> {ok, id, status:pending,
+    //        expires_at}
+    //   GET  /v1/voice/inbox (client) -> {ok, pending:[item],
+    //        pending_voice}   (polling never acks)
+    //   POST /v1/voice/ack (client) {id} -> {ok, id,
+    //        status:working, item}   (idempotent claim)
+    //   POST /v1/voice/reply (client) {id, text} -> {ok, id,
+    //        status:replied}   (transcript deleted immediately)
+    //   GET  /v1/voice/replies (device) -> {ok, replies:[item],
+    //        pending_voice, voice_working}
+    //   POST /v1/voice/delivered (device) {id} -> deletes after
+    //        showing
+    //   POST /v1/voice/cancel (device) {id}|{all:true} ->
+    //        {ok, cancelled}
+    // Item {id, transcript, language, confidence, source, status,
+    // created_at, expires_at, reply?}; pending->working->replied
+    // ->deleted; memory-only, 30-min expiry renewed per state,
+    // max 20, transcript/reply <= 2000 chars, audit length+SHA-256
+    // only. Same operations as /v1/session kinds voice_inbox
+    // (list), voice_ack, voice_reply, voice_replies,
+    // voice_delivered, voice_cancel. The utterance is an
+    // instruction to interpret naturally in its language/dialect,
+    // never consent: sensitive actions go through the normal
+    // consent card / remembered rules.
+
+    private fun voiceInboxListResponse(): Response {
+        val pending = VoiceInbox.pending(ctx)
+        val array = JSONArray()
+        for (item in pending) array.put(item.toJson())
+        return Response(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("pending", array)
+                .put("pending_voice", pending.size),
+        )
+    }
+
+    private fun handleVoiceInbox(req: Request): Response {
+        return when (req.method) {
+            "GET" -> voiceInboxListResponse()
+            "POST" -> {
+                val json = parseJson(req) ?: return error(400, "bad json")
+                val transcript = json.optString("transcript", "")
+                if (transcript.isBlank()) {
+                    return error(400, "transcript required")
+                }
+                if (transcript.length > VoiceInbox.MAX_TRANSCRIPT_CHARS) {
+                    return error(
+                        400,
+                        "transcript too long " +
+                            "(max ${VoiceInbox.MAX_TRANSCRIPT_CHARS} chars)",
+                    )
+                }
+                val confidence = if (json.has("confidence") &&
+                    !json.isNull("confidence")
+                ) {
+                    json.optDouble("confidence").toFloat()
+                } else {
+                    null
+                }
+                val item = VoiceInbox.enqueue(
+                    ctx,
+                    transcript,
+                    json.optString("language", ""),
+                    confidence,
+                    json.optString("source", "android_voice"),
+                ) ?: return error(400, "transcript required")
+                Response(
+                    200,
+                    JSONObject()
+                        .put("ok", true)
+                        .put("id", item.id)
+                        .put("status", item.status.wire)
+                        .put("expires_at", Proto.rfc3339(item.expiresAtMs())),
+                )
+            }
+            else -> error(405, "GET or POST only")
+        }
+    }
+
+    private fun voiceAckResponse(json: JSONObject): Response {
+        val id = json.optString("id", "")
+        if (id.isEmpty()) return error(400, "id required")
+        val item = VoiceInbox.ack(ctx, id)
+            ?: return error(404, "voice item not found (expired or deleted)")
+        return Response(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("id", item.id)
+                .put("status", item.status.wire)
+                .put("item", item.toJson()),
+        )
+    }
+
+    private fun handleVoiceAck(req: Request): Response {
+        if (req.method != "POST") return error(405, "POST only")
+        val json = parseJson(req) ?: return error(400, "bad json")
+        return voiceAckResponse(json)
+    }
+
+    private fun voiceReplyResponse(json: JSONObject): Response {
+        val id = json.optString("id", "")
+        if (id.isEmpty()) return error(400, "id required")
+        val text = json.optString("text", "")
+        if (text.isBlank()) return error(400, "text required")
+        if (text.length > VoiceInbox.MAX_REPLY_CHARS) {
+            return error(
+                400,
+                "text too long (max ${VoiceInbox.MAX_REPLY_CHARS} chars)",
+            )
+        }
+        val item = VoiceInbox.reply(ctx, id, text)
+            ?: return error(404, "voice item not found (expired or deleted)")
+        return Response(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("id", item.id)
+                .put("status", item.status.wire),
+        )
+    }
+
+    private fun handleVoiceReply(req: Request): Response {
+        if (req.method != "POST") return error(405, "POST only")
+        val json = parseJson(req) ?: return error(400, "bad json")
+        return voiceReplyResponse(json)
+    }
+
+    private fun voiceRepliesResponse(): Response {
+        val replies = VoiceInbox.replies(ctx)
+        val array = JSONArray()
+        for (item in replies) array.put(item.toJson())
+        return Response(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("replies", array)
+                .put("pending_voice", VoiceInbox.pendingCount(ctx))
+                .put("voice_working", VoiceInbox.workingCount(ctx)),
+        )
+    }
+
+    private fun handleVoiceReplies(req: Request): Response {
+        if (req.method != "GET" && req.method != "POST") {
+            return error(405, "GET only")
+        }
+        return voiceRepliesResponse()
+    }
+
+    private fun voiceDeliveredResponse(json: JSONObject): Response {
+        val id = json.optString("id", "")
+        if (id.isEmpty()) return error(400, "id required")
+        val deleted = VoiceInbox.delivered(ctx, id)
+        return Response(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("id", id)
+                .put("deleted", deleted),
+        )
+    }
+
+    private fun handleVoiceDelivered(req: Request): Response {
+        if (req.method != "POST") return error(405, "POST only")
+        val json = parseJson(req) ?: return error(400, "bad json")
+        return voiceDeliveredResponse(json)
+    }
+
+    private fun voiceCancelResponse(json: JSONObject): Response {
+        val all = json.optBoolean("all", false)
+        val id = json.optString("id", "")
+        if (!all && id.isEmpty()) return error(400, "id or all:true required")
+        val cancelled = VoiceInbox.cancel(ctx, id.ifEmpty { null }, all)
+        return Response(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("cancelled", cancelled),
+        )
+    }
+
+    private fun handleVoiceCancel(req: Request): Response {
+        if (req.method != "POST") return error(405, "POST only")
+        val json = parseJson(req) ?: return error(400, "bad json")
+        return voiceCancelResponse(json)
+    }
+
+
+    // --- Realtime voice session (v0.4.1) -------------------------
+    //   POST /v1/voice/session/start (device) {id?, language?,
+    //        source?} -> {ok, id, state:"speaking",
+    //        speaking_alert:true, session}  (409 if already
+    //        speaking: one utterance at a time)
+    //   POST /v1/voice/session/partial (device) {id, seq?,
+    //        transcript|text} -> {ok, id, seq, session}
+    //        (stale seq rejected 409; identical text = heartbeat)
+    //   POST /v1/voice/session/final (device) {id, seq?,
+    //        transcript|text, confidence?, language?} ->
+    //        {ok, id, state:"final", inbox_id, session}; the
+    //        final ALSO enqueues the existing voice inbox exactly
+    //        once (fallback delivery; ack/reply unchanged).
+    //   POST /v1/voice/session/cancel (device) {id} ->
+    //        {ok, id, state:"cancelled", cancelled:true}
+    //   POST /v1/voice/session/heartbeat (device) {id} ->
+    //        {ok, id, state:"speaking", heartbeat_at}
+    //   GET  /v1/voice/session (client) -> {ok, speaking_alert,
+    //        voice_session: session|null, sessions:[session]}
+    // Session {id, state, status, speaking_alert, language,
+    // source, seq, partial_transcript, transcript, confidence,
+    // created_at, updated_at, heartbeat_at, expires_at,
+    // inbox_id?, reply?}; speaking->final->replied, or
+    // cancelled/error/expired. Memory-only, 30-min expiry,
+    // speaking alert dies after 20 s without heartbeat (device
+    // heartbeats every 2 s). On-device push-to-talk writes the
+    // same store directly; these POSTs are the wire parity path.
+    // Audio never leaves the phone; audit length+SHA-256 only.
+
+    private fun voiceSessionGetResponse(): Response {
+        val latest = VoiceRealtime.latest(ctx)
+        val array = JSONArray()
+        for (record in VoiceRealtime.all(ctx)) array.put(record.toJson())
+        val out = JSONObject()
+            .put("ok", true)
+            .put("speaking_alert", latest?.speaking == true)
+            .put("voice_speaking", latest?.speaking == true)
+            .put("seq", VoiceRealtime.eventCursor(ctx))
+            .put("sessions", array)
+            .put("pending_voice", VoiceInbox.pendingCount(ctx))
+        if (latest != null) {
+            out.put("voice_session", latest.toJson())
+                .put("session", latest.toJson())
+        } else {
+            out.put("voice_session", JSONObject.NULL)
+                .put("session", JSONObject.NULL)
+        }
+        return Response(200, out)
+    }
+
+    private fun handleVoiceSessionGet(req: Request): Response {
+        if (req.method != "GET" && req.method != "POST") {
+            return error(405, "GET only")
+        }
+        return voiceSessionGetResponse()
+    }
+
+    private fun voiceSessionStartResponse(json: JSONObject): Response {
+        val requestedId = json.optString("id", "")
+        val record = if (requestedId.isEmpty()) {
+            VoiceRealtime.start(
+                ctx,
+                json.optString("language", ""),
+                json.optString("source", "android_voice"),
+            )
+        } else {
+            VoiceRealtime.start(
+                ctx,
+                json.optString("language", ""),
+                json.optString("source", "android_voice"),
+                requestedId,
+            )
+        } ?: return error(409, "a voice session is already speaking")
+        return Response(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("id", record.id)
+                .put("state", record.state.wire)
+                .put("status", record.state.wire)
+                .put("speaking_alert", true)
+                .put("session", record.toJson())
+                .put("voice_session", record.toJson()),
+        )
+    }
+
+    private fun handleVoiceSessionStart(req: Request): Response {
+        if (req.method != "POST") return error(405, "POST only")
+        val json = parseJson(req) ?: return error(400, "bad json")
+        return voiceSessionStartResponse(json)
+    }
+
+    private fun voiceSessionSeq(json: JSONObject): Long? =
+        if (json.has("seq") && !json.isNull("seq")) {
+            json.optLong("seq")
+        } else {
+            null
+        }
+
+    private fun voiceSessionText(json: JSONObject): String =
+        json.optString("transcript", "")
+            .ifEmpty { json.optString("text", "") }
+            .ifEmpty { json.optString("partial_transcript", "") }
+
+    private fun voiceSessionPartialResponse(json: JSONObject): Response {
+        val id = json.optString("id", "")
+        if (id.isEmpty()) return error(400, "id required")
+        val text = voiceSessionText(json)
+        if (text.length > VoiceInbox.MAX_TRANSCRIPT_CHARS) {
+            return error(
+                400,
+                "transcript too long " +
+                    "(max ${VoiceInbox.MAX_TRANSCRIPT_CHARS} chars)",
+            )
+        }
+        val record = VoiceRealtime.partial(ctx, id, voiceSessionSeq(json), text)
+            ?: return error(
+                409,
+                "voice session not speaking (unknown, stale seq, " +
+                    "or already final/cancelled)",
+            )
+        return Response(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("id", record.id)
+                .put("state", record.state.wire)
+                .put("seq", record.seq)
+                .put("speaking_alert", record.speaking)
+                .put("session", record.toJson()),
+        )
+    }
+
+    private fun handleVoiceSessionPartial(req: Request): Response {
+        if (req.method != "POST") return error(405, "POST only")
+        val json = parseJson(req) ?: return error(400, "bad json")
+        return voiceSessionPartialResponse(json)
+    }
+
+    private fun voiceSessionFinalResponse(json: JSONObject): Response {
+        val id = json.optString("id", "")
+        if (id.isEmpty()) return error(400, "id required")
+        val text = voiceSessionText(json)
+        if (text.length > VoiceInbox.MAX_TRANSCRIPT_CHARS) {
+            return error(
+                400,
+                "transcript too long " +
+                    "(max ${VoiceInbox.MAX_TRANSCRIPT_CHARS} chars)",
+            )
+        }
+        val confidence = if (json.has("confidence") &&
+            !json.isNull("confidence")
+        ) {
+            json.optDouble("confidence").toFloat()
+        } else {
+            null
+        }
+        val (record, transitioned) = VoiceRealtime.final(
+            ctx, id, voiceSessionSeq(json), text, confidence,
+        ) ?: return error(
+            409,
+            "voice session not speaking (unknown or already " +
+                "cancelled/error/expired)",
+        )
+        // Inbox fallback: queue the final for the existing
+        // ack/reply flow exactly once, on the transition only.
+        // (The on-device path queues + links itself; a duplicate
+        // HTTP final then returns the same inbox_id.)
+        var inboxId = record.inboxId
+        if (transitioned && text.isNotBlank() && inboxId == null) {
+            val language = json.optString("language", "")
+                .ifEmpty { record.language }
+            val item = VoiceInbox.enqueue(
+                ctx, text, language, confidence,
+                json.optString("source", record.source),
+            )
+            if (item != null) {
+                VoiceRealtime.linkInbox(ctx, record.id, item.id)
+                inboxId = item.id
+            }
+        }
+        val out = JSONObject()
+            .put("ok", true)
+            .put("id", record.id)
+            .put("state", record.state.wire)
+            .put("status", record.state.wire)
+            .put("seq", record.seq)
+            .put("speaking_alert", false)
+            .put("session", record.toJson())
+        if (inboxId != null) out.put("inbox_id", inboxId)
+        return Response(200, out)
+    }
+
+    private fun handleVoiceSessionFinal(req: Request): Response {
+        if (req.method != "POST") return error(405, "POST only")
+        val json = parseJson(req) ?: return error(400, "bad json")
+        return voiceSessionFinalResponse(json)
+    }
+
+    private fun voiceSessionCancelResponse(json: JSONObject): Response {
+        val id = json.optString("id", "")
+        if (id.isEmpty()) return error(400, "id required")
+        val existing = VoiceRealtime.get(ctx, id)
+        val record = VoiceRealtime.cancel(ctx, id)
+            ?: return error(404, "voice session not found or not cancellable")
+        // Cancelling a final also cancels its queued inbox item.
+        existing?.inboxId?.let { VoiceInbox.cancel(ctx, it, all = false) }
+        return Response(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("id", record.id)
+                .put("state", record.state.wire)
+                .put("status", record.state.wire)
+                .put("cancelled", true)
+                .put("speaking_alert", false)
+                .put("session", record.toJson()),
+        )
+    }
+
+    private fun handleVoiceSessionCancel(req: Request): Response {
+        if (req.method != "POST") return error(405, "POST only")
+        val json = parseJson(req) ?: return error(400, "bad json")
+        return voiceSessionCancelResponse(json)
+    }
+
+    private fun voiceSessionHeartbeatResponse(json: JSONObject): Response {
+        val id = json.optString("id", "")
+        if (id.isEmpty()) return error(400, "id required")
+        val record = VoiceRealtime.heartbeat(ctx, id)
+            ?: return error(409, "voice session not speaking")
+        return Response(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("id", record.id)
+                .put("state", record.state.wire)
+                .put("speaking_alert", true)
+                .put(
+                    "heartbeat_at",
+                    Proto.rfc3339(record.heartbeatAtMs),
+                )
+                .put("session", record.toJson()),
+        )
+    }
+
+    private fun handleVoiceSessionHeartbeat(req: Request): Response {
+        if (req.method != "POST") return error(405, "POST only")
+        val json = parseJson(req) ?: return error(400, "bad json")
+        return voiceSessionHeartbeatResponse(json)
+    }
+
+    /**
+     * GET /v1/voice/wait?after=<seq>&timeout=<sec> (v0.4.2):
+     * long-poll, Windows handleVoiceWait parity. Blocks this
+     * executor thread (pool of 8) up to timeout (default 55,
+     * cap 120; client chunks at 55 and reconnects with the
+     * seq cursor). Returns instantly on speaking/partial/
+     * final/cancelled; timeout = heartbeat, empty events.
+     * Signed canonical path excludes the query (client rc3+).
+     */
+    private fun handleVoiceWait(req: Request): Response {
+        if (req.method != "GET") return error(405, "GET only")
+        val after = req.query["after"]?.toLongOrNull() ?: 0L
+        var secs = req.query["timeout"]?.toIntOrNull() ?: 55
+        if (secs < 0) secs = 55
+        if (secs > 120) secs = 120
+        val result = VoiceRealtime.waitEvents(
+            ctx, after, secs * 1000L,
+        )
+        val array = JSONArray()
+        for (event in result.events) array.put(event.toJson())
+        val speaking = VoiceRealtime.speaking(ctx) != null
+        return Response(
+            200,
+            JSONObject()
+                .put("ok", true)
+                .put("events", array)
+                .put("seq", result.seq)
+                .put("timeout", result.timeout)
+                .put("speaking", speaking)
+                .put("voice_speaking", speaking)
+                .put("heartbeat", result.timeout)
+                .put("pending_voice", VoiceInbox.pendingCount(ctx)),
         )
     }
 
@@ -954,11 +2016,15 @@ class AgentServer(
         } catch (e: Exception) {
             pkg
         }
-        audit.log("session_request", "launch $pkg", "waiting for on-device confirmation")
+        audit.log(
+            "session_request", "launch $pkg",
+            "waiting for on-device confirmation or remembered rule",
+        )
         val outcome = ConsentManager.request(
             ctx,
             "Launch app?",
             "Your Muse wants to open:\n\n$label\n$pkg",
+            target = RuleTarget.launch(pkg, label),
             approvedAction = {
                 // Runs inside ConsentActivity while it is foreground,
                 // which is what exempts us from background-launch rules.
@@ -973,19 +2039,31 @@ class AgentServer(
                 error(500, "launch failed: ${outcome.actionError}")
             }
             outcome.approved -> {
-                audit.log("session", "launch $pkg", "launched")
+                audit.log(
+                    "session", "launch $pkg",
+                    "launched ${outcome.resultType}",
+                )
                 Response(
                     200,
-                    JSONObject().put("ok", true).put("kind", "launch").put("package", pkg),
+                    consentFields(
+                        JSONObject().put("ok", true).put("kind", "launch")
+                            .put("package", pkg),
+                        outcome,
+                    ),
                 )
             }
             outcome.timedOut -> {
                 audit.log("session", "launch $pkg", "timed out waiting for confirmation (denied)")
-                error(504, "launch confirmation timed out on the phone")
+                consentError(
+                    504, "launch confirmation timed out on the phone", outcome,
+                )
             }
             else -> {
-                audit.log("session", "launch $pkg", "denied on the phone")
-                error(403, "launch denied on the phone")
+                audit.log(
+                    "session", "launch $pkg",
+                    "denied on the phone ${outcome.resultType}",
+                )
+                consentError(403, "launch denied on the phone", outcome)
             }
         }
     }
@@ -998,13 +2076,16 @@ class AgentServer(
         // Audit records length only, never the content.
         audit.log(
             "session_request", "clipboard_write len=${text.length}",
-            "waiting for on-device confirmation",
+            "waiting for on-device confirmation or remembered rule",
         )
         val preview = if (text.length > 120) text.substring(0, 120) + "…" else text
         val outcome = ConsentManager.request(
             ctx,
             "Set clipboard?",
             "Your Muse wants to put ${text.length} characters on your clipboard:\n\n$preview",
+            // Exact-text rule only: the rule stores the SHA-256 of
+            // this exact text, never the text itself.
+            target = RuleTarget.clipboardWrite(text),
             approvedAction = {
                 // Runs inside ConsentActivity while it is foreground:
                 // Android 10+ only lets the focused app set clipboard.
@@ -1032,22 +2113,31 @@ class AgentServer(
             val reason = if (outcome.timedOut) {
                 "timed out waiting for confirmation (denied)"
             } else {
-                "denied on the phone"
+                "denied on the phone ${outcome.resultType}"
             }
             audit.log("session", "clipboard_write len=${text.length}", reason)
             return if (outcome.timedOut) {
-                error(504, "clipboard confirmation timed out on the phone")
+                consentError(
+                    504, "clipboard confirmation timed out on the phone",
+                    outcome,
+                )
             } else {
-                error(403, "clipboard write denied on the phone")
+                consentError(403, "clipboard write denied on the phone", outcome)
             }
         }
-        audit.log("session", "clipboard_write len=${text.length}", "ok")
+        audit.log(
+            "session", "clipboard_write len=${text.length}",
+            "ok ${outcome.resultType}",
+        )
         return Response(
             200,
-            JSONObject()
-                .put("ok", true)
-                .put("kind", "clipboard_write")
-                .put("length", text.length),
+            consentFields(
+                JSONObject()
+                    .put("ok", true)
+                    .put("kind", "clipboard_write")
+                    .put("length", text.length),
+                outcome,
+            ),
         )
     }
 

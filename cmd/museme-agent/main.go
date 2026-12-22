@@ -55,8 +55,11 @@ import (
 	"sync"
 	"time"
 
+	"museme/internal/activity"
 	"museme/internal/pairing"
 	"museme/internal/proto"
+	"museme/internal/rules"
+	"museme/internal/screen"
 	"museme/internal/version"
 )
 
@@ -370,38 +373,58 @@ func validateReason(reason string) error {
 // Sensitive commands are allowed only after a human approves them in the
 // tray popup (when approvals are enabled). Routine build/test commands
 // match none of these and run unattended.
+// category is the human display label; canonical is the rule-engine
+// category. Delete, git push and install canonicalize to the
+// hard-coded never-remember list, so they can never be remembered
+// even though other sensitive commands can (exact command only).
 var sensitivePatterns = []struct {
-	category string
-	re       *regexp.Regexp
+	category  string
+	canonical string
+	re        *regexp.Regexp
 }{
-	{"delete files", regexp.MustCompile(`(?i)\b(remove-item|rmdir|del|erase|clear-content)\b`)},
-	{"move/rename files", regexp.MustCompile(`(?i)\b(move-item|rename-item)\b`)},
-	{"git push / destructive git", regexp.MustCompile(`(?i)\bgit\s+(push|reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D)\b`)},
-	{"install software/packages", regexp.MustCompile(`(?i)\b(winget|choco|scoop)\s+install\b|\b(npm|pip|pip3|gem|cargo|dotnet)\s+(install|add)\b|\bmsiexec\b`)},
-	{"download from network", regexp.MustCompile(`(?i)\b(invoke-webrequest|invoke-restmethod|iwr|curl|wget|bitsadmin|start-bitstransfer)\b`)},
-	{"start/stop processes", regexp.MustCompile(`(?i)\b(start-process|stop-process|taskkill|kill)\b`)},
-	{"system configuration change", regexp.MustCompile(`(?i)\b(new-service|start-service|restart-service|schtasks\s+/(create|delete|change)|set-itemproperty\s+hklm:|new-itemproperty\s+hklm:)\b`)},
+	{"delete files", rules.CatDelete, regexp.MustCompile(`(?i)\b(remove-item|rmdir|del|erase|clear-content)\b`)},
+	{"move/rename files", "exec_move", regexp.MustCompile(`(?i)\b(move-item|rename-item)\b`)},
+	{"git push / destructive git", rules.CatGitPush, regexp.MustCompile(`(?i)\bgit\s+(push|reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D)\b`)},
+	{"install software/packages", rules.CatInstall, regexp.MustCompile(`(?i)\b(winget|choco|scoop)\s+install\b|\b(npm|pip|pip3|gem|cargo|dotnet)\s+(install|add)\b|\bmsiexec\b`)},
+	{"download from network", "exec_download", regexp.MustCompile(`(?i)\b(invoke-webrequest|invoke-restmethod|iwr|curl|wget|bitsadmin|start-bitstransfer)\b`)},
+	{"start/stop processes", "exec_process", regexp.MustCompile(`(?i)\b(start-process|stop-process|taskkill|kill)\b`)},
+	{"system configuration change", "exec_system", regexp.MustCompile(`(?i)\b(new-service|start-service|restart-service|schtasks\s+/(create|delete|change)|set-itemproperty\s+hklm:|new-itemproperty\s+hklm:)\b`)},
 }
 
 func sensitiveCategory(cmd string) string {
+	display, _ := sensitiveCanonical(cmd)
+	return display
+}
+
+func sensitiveCanonical(cmd string) (display, canonical string) {
 	for _, sp := range sensitivePatterns {
 		if sp.re.MatchString(cmd) {
-			return sp.category
+			return sp.category, sp.canonical
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // --- Approvals ---------------------------------------------------------------
 
+// pendingApproval is one consent card waiting for the tray. Detail
+// is what the card shows (exact command/path/text); Target is the
+// redacted display stored on any rule; TargetHash is the exact-match
+// key. Rememberable=false renders the once-only card (never-remember
+// categories: elevation, delete, git push, screen start, pairing,
+// credential, outside roots, install).
 type pendingApproval struct {
-	ID       string    `json:"id"`
-	Kind     string    `json:"kind"`
-	Category string    `json:"category"`
-	Detail   string    `json:"detail"`
-	Created  time.Time `json:"created"`
-	Expires  time.Time `json:"expires"`
-	decision chan bool
+	ID           string    `json:"id"`
+	Kind         string    `json:"kind"`
+	Category     string    `json:"category"` // canonical rule category
+	Display      string    `json:"display"`  // human category label
+	Detail       string    `json:"detail"`   // shown on the card
+	Target       string    `json:"target"`   // redacted rule display
+	TargetHash   string    `json:"target_hash"`
+	Rememberable bool      `json:"rememberable"`
+	Created      time.Time `json:"created"`
+	Expires      time.Time `json:"expires"`
+	decision     chan rules.Choice
 }
 
 type approvalManager struct {
@@ -413,14 +436,20 @@ func newApprovalManager() *approvalManager {
 	return &approvalManager{pending: map[string]*pendingApproval{}}
 }
 
-// request blocks until the tray decides or the timeout expires (deny).
-func (m *approvalManager) request(kind, category, detail string, timeout time.Duration) (approved, timedOut bool) {
+// requestChoice blocks until the tray decides or the timeout
+// expires (deny once). The tray card is the only surface that can
+// return a remembering choice; the balloon/notification fallback
+// and old trays send approve/deny booleans, mapped to once-only.
+func (m *approvalManager) requestChoice(kind, category, display, detail, target, targetHash string, timeout time.Duration) (rules.Choice, bool) {
 	idBytes := make([]byte, 8)
 	_, _ = rand.Read(idBytes)
 	pa := &pendingApproval{
-		ID: hex.EncodeToString(idBytes), Kind: kind, Category: category,
-		Detail: detail, Created: time.Now(), Expires: time.Now().Add(timeout),
-		decision: make(chan bool, 1),
+		ID: hex.EncodeToString(idBytes), Kind: kind,
+		Category: rules.CanonicalCategory(category), Display: display,
+		Detail: detail, Target: target, TargetHash: targetHash,
+		Rememberable: rules.Rememberable(category),
+		Created:      time.Now(), Expires: time.Now().Add(timeout),
+		decision: make(chan rules.Choice, 1),
 	}
 	m.mu.Lock()
 	m.pending[pa.ID] = pa
@@ -431,11 +460,17 @@ func (m *approvalManager) request(kind, category, detail string, timeout time.Du
 		m.mu.Unlock()
 	}()
 	select {
-	case ok := <-pa.decision:
-		return ok, false
+	case choice := <-pa.decision:
+		return choice, false
 	case <-time.After(timeout):
-		return false, true
+		return rules.DenyOnce, true
 	}
+}
+
+// request is the legacy boolean form (pairing tests, once-only).
+func (m *approvalManager) request(kind, category, detail string, timeout time.Duration) (approved, timedOut bool) {
+	choice, timedOut := m.requestChoice(kind, category, category, detail, "", "", timeout)
+	return choice == rules.ApproveOnce, timedOut
 }
 
 func (m *approvalManager) list() []*pendingApproval {
@@ -449,7 +484,13 @@ func (m *approvalManager) list() []*pendingApproval {
 	return out
 }
 
-func (m *approvalManager) decide(id string, approve bool) bool {
+func (m *approvalManager) get(id string) *pendingApproval {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pending[id]
+}
+
+func (m *approvalManager) decideChoice(id string, choice rules.Choice) bool {
 	m.mu.Lock()
 	pa, ok := m.pending[id]
 	m.mu.Unlock()
@@ -457,11 +498,162 @@ func (m *approvalManager) decide(id string, approve bool) bool {
 		return false
 	}
 	select {
-	case pa.decision <- approve:
+	case pa.decision <- choice:
 		return true
 	default:
 		return false
 	}
+}
+
+func (m *approvalManager) decide(id string, approve bool) bool {
+	choice := rules.DenyOnce
+	if approve {
+		choice = rules.ApproveOnce
+	}
+	return m.decideChoice(id, choice)
+}
+
+// --- Consent gate (flexible approval, v1.2) ---------------------------------
+//
+// gateRequest is one exact thing needing consent. Callers run hard
+// policy first (roots/protected/denylist/readonly/pause); the gate
+// then checks remembered rules, and only asks the tray when no rule
+// decides. Voice never reaches this gate (voice is tray-local input
+// with its own once-only confirmation card), and the rule store
+// itself refuses voice-created/used rules as a second line.
+type gateRequest struct {
+	Kind     string // exec|launch|control_start|exec_elevated|clipboard_write|pair
+	Category string // canonical
+	Display  string // human label for the card
+	Detail   string // exact content shown on the card
+	Target   string // redacted display stored on a rule / audited
+	// Canonical is the exact target hashed for rule matching
+	// (exact command, exact clipboard text, path+args). Never stored.
+	Canonical string
+	Timeout   time.Duration
+	// PromptWhenApprovalsOff: launch/control/elevated/clipboard/pair
+	// always card; sensitive exec honours the tray approvals toggle
+	// (but deny rules/snoozes are still enforced when it is off).
+	PromptWhenApprovalsOff bool
+}
+
+type gateResult struct {
+	Decision rules.Decision
+	Rule     *rules.Rule
+	Choice   rules.Choice
+	TimedOut bool
+	Paused   bool // human chose deny + pause
+}
+
+func (g gateResult) approved() bool {
+	return g.Decision == rules.ApprovedOnce || g.Decision == rules.ApprovedByRule
+}
+
+// errorText is the client-facing denial reason for a gate result.
+func (g gateResult) errorText() string {
+	switch {
+	case g.TimedOut:
+		return "approval timed out (denied)"
+	case g.Decision == rules.DeniedAlways:
+		return "denied always by local approval rule (revoke it in the tray Approval rules menu to be asked again)"
+	case g.Decision == rules.Snoozed:
+		return "ask me later: the human snoozed this exact request; retry later, not now"
+	case g.Paused:
+		return "denied by local approval; agent paused by the human"
+	default:
+		return "denied by local approval"
+	}
+}
+
+func (s *Server) auditLog(event, detail, result string) {
+	if s.audit != nil {
+		s.audit.Log(event, detail, result)
+	}
+}
+
+// ruleStore lazily opens rules.json beside the config. A corrupt
+// file is quarantined (renamed aside, audited) and the store starts
+// empty: prompt-every-time, never silently allow.
+func (s *Server) ruleStore() *rules.Store {
+	s.rulesOnce.Do(func() {
+		path := ""
+		if s.dir != "" {
+			path = filepath.Join(s.dir, "rules.json")
+		}
+		store := rules.NewStore(path, s.auditLog)
+		if err := store.Load(); err != nil {
+			quarantine := path + ".corrupt-" + time.Now().UTC().Format("20060102-150405")
+			_ = os.Rename(path, quarantine)
+			s.auditLog("rule_revoke", "rules file unreadable: "+err.Error(),
+				"quarantined to "+filepath.Base(quarantine)+"; starting with no rules (prompt every time)")
+			store = rules.NewStore(path, s.auditLog)
+		}
+		s.rulesStore = store
+	})
+	return s.rulesStore
+}
+
+func (s *Server) approvalMgr() *approvalManager {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.approvals == nil {
+		s.approvals = newApprovalManager()
+	}
+	return s.approvals
+}
+
+// gate runs the consent decision for one exact request.
+func (s *Server) gate(req gateRequest) gateResult {
+	category := rules.CanonicalCategory(req.Category)
+	ruleReq := rules.Request{
+		Category:   category,
+		Target:     req.Target,
+		TargetHash: rules.HashTarget(category, req.Canonical),
+	}
+	store := s.ruleStore()
+	if decision, rule := store.Check(ruleReq, "client"); decision != "" {
+		// Rule use/expiry already audited by the store.
+		return gateResult{Decision: decision, Rule: rule}
+	}
+	if !req.PromptWhenApprovalsOff && !s.config().approvalsEnabled() {
+		s.auditLog("approval_request", req.Display+": "+req.Target,
+			"approval popups off in tray; allowed without card")
+		return gateResult{Decision: rules.ApprovedOnce}
+	}
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+	s.auditLog("approval_request", req.Display+": "+req.Target, "waiting for tray decision")
+	choice, timedOut := s.approvalMgr().requestChoice(req.Kind, category,
+		req.Display, req.Detail, req.Target, ruleReq.TargetHash, timeout)
+	if timedOut {
+		s.auditLog("approval_decision", req.Display+": "+req.Target,
+			"timed out (denied_once)")
+		return gateResult{Decision: rules.DeniedOnce, Choice: choice, TimedOut: true}
+	}
+	decision, rule, err := store.ApplyChoice(ruleReq, choice, "windows-tray")
+	if err != nil {
+		// A remembering choice for a never-remember category (or a
+		// persistence failure) must never become an approval.
+		s.auditLog("approval_decision", req.Display+": "+req.Target,
+			"choice "+string(choice)+" refused: "+err.Error())
+		return gateResult{Decision: rules.DeniedOnce, Choice: choice}
+	}
+	res := gateResult{Decision: decision, Rule: rule, Choice: choice}
+	if choice == rules.DenyPause {
+		cfg := s.config()
+		cfg.Paused = true
+		if err := s.updateConfig(cfg); err != nil {
+			s.auditLog("control", "deny+pause", "pause failed: "+err.Error())
+		} else {
+			res.Paused = true
+			s.auditLog("control", "deny+pause from consent card", "agent paused")
+		}
+	}
+	s.auditLog("approval_decision", req.Display+": "+req.Target,
+		"choice="+string(choice)+" decision="+string(decision))
+	return res
 }
 
 // --- Server ----------------------------------------------------------------
@@ -484,6 +676,19 @@ type Server struct {
 	approvals *approvalManager
 	sessions  *sessionManager
 	control   *controlState
+
+	// Flexible-approval rules (v1.2), opened lazily by ruleStore.
+	rulesOnce  sync.Once
+	rulesStore *rules.Store
+	// Voice inbox (v1.2), memory-only, opened lazily by voiceBox.
+	voiceOnce  sync.Once
+	voiceStore *voiceInbox
+	// Tray-reported screen-control master toggle, so control_start
+	// can be refused before showing a card the tray would deny.
+	// Unknown (old tray) means: card first, tray re-checks.
+	screenMu      sync.Mutex
+	screenKnown   bool
+	screenAllowed bool
 
 	// Pairing window state (memory only; restart closes it).
 	// pairMu makes token claims atomic.
@@ -600,6 +805,36 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
 }
 
+// writeGateErr answers a consent denial with the machine-readable
+// decision (approved_once|approved_by_rule|denied_once|
+// denied_always|snoozed) so the client stops re-asking blocked
+// things and knows a snooze means retry later.
+func writeGateErr(w http.ResponseWriter, status int, g gateResult) {
+	out := map[string]any{
+		"ok": false, "error": g.errorText(), "decision": string(g.Decision),
+	}
+	if g.TimedOut {
+		out["timed_out"] = true
+	}
+	if g.Paused {
+		out["paused"] = true
+	}
+	if g.Rule != nil {
+		out["rule_id"] = g.Rule.ID
+	}
+	writeJSON(w, status, out)
+}
+
+// addDecision stamps a success response with its consent decision.
+func addDecision(out map[string]any, g gateResult) {
+	out["decision"] = string(g.Decision)
+	if g.Rule != nil {
+		out["rule_id"] = g.Rule.ID
+		out["rule_scope"] = string(g.Rule.Scope)
+		out["rule_effect"] = string(g.Rule.Effect)
+	}
+}
+
 // auth wraps a handler with signature verification, replay protection,
 // role restriction and the pause switch. Status stays available while
 // paused; tray control/approval endpoints also work while paused so the
@@ -679,10 +914,27 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ []byte) 
 		"pairing_open":       pairingOpen,
 		"pairing_expires_at": pairingExpires,
 		"approvals_enabled":  cfg.approvalsEnabled(),
-		"pending_approvals":  len(s.approvals.list()),
+		"pending_approvals":  len(s.approvalMgr().list()),
 		"pending_session":    s.sessions.count(),
 		"uptime_sec":         int(time.Since(s.started).Seconds()),
 	}
+	ruleCount, ruleLastUsed := s.ruleStore().Stats()
+	out["rules_count"] = ruleCount
+	if ruleLastUsed != nil {
+		out["rules_last_used_at"] = ruleLastUsed.UTC().Format(time.RFC3339)
+	} else {
+		out["rules_last_used_at"] = ""
+	}
+	pendingVoice, voiceWorking, voiceReplies := s.voiceBox().counts()
+	out["pending_voice"] = pendingVoice
+	out["voice_working"] = voiceWorking
+	out["voice_replies"] = voiceReplies
+	out["voice_speaking"] = voiceRT().Speaking()
+	s.screenMu.Lock()
+	if s.screenKnown {
+		out["screen_control_allowed"] = s.screenAllowed
+	}
+	s.screenMu.Unlock()
 	if fp := s.clientKeyFingerprint(); fp != "" {
 		out["client_key_fingerprint"] = fp
 	}
@@ -898,20 +1150,25 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request, body []byte)
 		writeErr(w, http.StatusForbidden, "cwd "+err.Error())
 		return
 	}
-	if s.config().approvalsEnabled() {
-		if category := sensitiveCategory(req.Command); category != "" {
-			s.audit.Log("approval_request", category+": "+req.Command, "waiting for tray decision")
-			approved, timedOut := s.approvals.request("exec", category, req.Command, 120*time.Second)
-			if !approved {
-				reason := "denied by local approval"
-				if timedOut {
-					reason = "approval timed out (denied)"
-				}
-				s.audit.Log("exec", req.Command, reason)
-				writeErr(w, http.StatusForbidden, reason)
-				return
-			}
-			s.audit.Log("approval_granted", category+": "+req.Command, "approved in tray")
+	// Sensitive commands go through the consent gate: exact-match
+	// rules first (deny rules bite even with popups off), then the
+	// tray card. Delete/git-push/install are never-remember and
+	// always card (unless the human turned sensitive popups off).
+	var gateRes *gateResult
+	if display, canonical := sensitiveCanonical(req.Command); display != "" {
+		sum := sha256.Sum256([]byte(req.Command))
+		g := s.gate(gateRequest{
+			Kind: "exec", Category: canonical, Display: display,
+			Detail: req.Command, Canonical: req.Command + "\x00cwd=" + checkedCwd,
+			Target: fmt.Sprintf("command sha256=%s len=%d",
+				hex.EncodeToString(sum[:])[:12], len(req.Command)),
+			Timeout: 120 * time.Second,
+		})
+		gateRes = &g
+		if !g.approved() {
+			s.audit.Log("exec", req.Command, g.errorText()+" decision="+string(g.Decision))
+			writeGateErr(w, http.StatusForbidden, g)
+			return
 		}
 	}
 	timeout := req.TimeoutSec
@@ -954,22 +1211,30 @@ func (s *Server) handleExec(w http.ResponseWriter, r *http.Request, body []byte)
 	}
 	s.audit.Log("exec", req.Command+" [cwd="+checkedCwd+"]",
 		fmt.Sprintf("exit=%d timeout=%v duration=%s", exitCode, timedOut, duration.Round(time.Millisecond)))
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"ok": true, "exit_code": exitCode, "timed_out": timedOut,
 		"duration_ms": duration.Milliseconds(),
 		"stdout":      stdout.buf.String(), "stderr": stderr.buf.String(),
-	})
+	}
+	if gateRes != nil {
+		addDecision(out, *gateRes)
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // --- Tray endpoints (tray role only) -----------------------------------------
 
 func (s *Server) handleApprovalsList(w http.ResponseWriter, r *http.Request, _ []byte) {
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pending": s.approvals.list()})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pending": s.approvalMgr().list()})
 }
 
 type decideReq struct {
-	ID      string `json:"id"`
-	Approve bool   `json:"approve"`
+	ID string `json:"id"`
+	// Choice is the flexible-approval pick from the consent card.
+	// Approve (legacy boolean) is the once-only path: notification/
+	// balloon actions and old trays can never create rules.
+	Choice  string `json:"choice"`
+	Approve *bool  `json:"approve"`
 }
 
 func (s *Server) handleApprovalsDecide(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -978,12 +1243,88 @@ func (s *Server) handleApprovalsDecide(w http.ResponseWriter, r *http.Request, b
 		writeErr(w, http.StatusBadRequest, "bad json")
 		return
 	}
-	if !s.approvals.decide(req.ID, req.Approve) {
+	choice := rules.Choice(req.Choice)
+	if choice == "" {
+		if req.Approve == nil {
+			writeErr(w, http.StatusBadRequest, "choice or approve required")
+			return
+		}
+		choice = rules.DenyOnce
+		if *req.Approve {
+			choice = rules.ApproveOnce
+		}
+	}
+	pa := s.approvalMgr().get(req.ID)
+	if pa == nil {
 		writeErr(w, http.StatusNotFound, "no such pending approval")
 		return
 	}
-	s.audit.Log("approval_decision", req.ID, fmt.Sprintf("approve=%v", req.Approve))
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if !rules.ValidChoice(pa.Category, choice) {
+		// Never-remember categories cannot be remembered, even by a
+		// buggy/malicious tray build. The card stays pending so the
+		// human can still pick a valid once-only choice.
+		s.audit.Log("approval_decision", pa.Display+": "+pa.Target,
+			"refused invalid choice "+string(choice)+" for category "+pa.Category)
+		writeErr(w, http.StatusBadRequest,
+			"choice "+string(choice)+" is not allowed for "+pa.Category+" (never remembered)")
+		return
+	}
+	if !s.approvalMgr().decideChoice(req.ID, choice) {
+		writeErr(w, http.StatusNotFound, "no such pending approval")
+		return
+	}
+	s.audit.Log("approval_decision", req.ID, "choice="+string(choice))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "choice": string(choice)})
+}
+
+// --- Approval rules manager (tray role only) ----------------------------------
+//
+// The paired client can neither list nor revoke rules: remembering
+// is the human's local state. Revoke one / revoke all restores
+// prompt-every-time; clear-session is the tray-restart signal that
+// kills session rules and snoozes.
+
+func (s *Server) handleRulesList(w http.ResponseWriter, r *http.Request, _ []byte) {
+	store := s.ruleStore()
+	count, lastUsed := store.Stats()
+	out := map[string]any{
+		"ok": true, "rules": store.List(), "rules_count": count,
+		"rules_last_used_at": "",
+	}
+	if lastUsed != nil {
+		out["rules_last_used_at"] = lastUsed.UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+type rulesRevokeReq struct {
+	ID  string `json:"id"`
+	All bool   `json:"all"`
+}
+
+func (s *Server) handleRulesRevoke(w http.ResponseWriter, r *http.Request, body []byte) {
+	var req rulesRevokeReq
+	if err := json.Unmarshal(body, &req); err != nil || (!req.All && req.ID == "") {
+		writeErr(w, http.StatusBadRequest, "bad json: id or all required")
+		return
+	}
+	store := s.ruleStore()
+	if req.All {
+		n := store.RevokeAll("windows-tray")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": n})
+		return
+	}
+	if !store.Revoke(req.ID, "windows-tray") {
+		writeErr(w, http.StatusNotFound, "no such rule")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": 1})
+}
+
+func (s *Server) handleRulesClearSession(w http.ResponseWriter, r *http.Request, _ []byte) {
+	n := s.ruleStore().ClearSession("tray restart")
+	s.audit.Log("rule_revoke", "clear-session", fmt.Sprintf("cleared %d session rules (tray restart)", n))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "cleared": n})
 }
 
 type controlReq struct {
@@ -993,6 +1334,9 @@ type controlReq struct {
 	// ControlStop lets the tray (menu stop, toggle off, local expiry)
 	// clear the agent-side screen-control session.
 	ControlStop *bool `json:"control_stop"`
+	// ScreenControlAllowed mirrors the tray master toggle so
+	// control_start can fail before a card is shown.
+	ScreenControlAllowed *bool `json:"screen_control_allowed"`
 }
 
 func (s *Server) handleControl(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -1000,6 +1344,20 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request, body []by
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeErr(w, http.StatusBadRequest, "bad json")
 		return
+	}
+	if req.ScreenControlAllowed != nil {
+		s.screenMu.Lock()
+		s.screenKnown = true
+		s.screenAllowed = *req.ScreenControlAllowed
+		s.screenMu.Unlock()
+		if req.Paused == nil && req.Mode == nil &&
+			req.ApprovalsEnabled == nil && req.ControlStop == nil {
+			// Toggle sync only: no config write, no audit spam.
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "screen_control_allowed": *req.ScreenControlAllowed,
+			})
+			return
+		}
 	}
 	cfg := s.config()
 	if req.Paused != nil {
@@ -1175,16 +1533,27 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		detail += "\n\nThis replaces the currently paired Muse."
 	}
 	s.audit.Log("pair_request", "key_fp="+keyFP, "waiting for tray confirmation")
-	approved, timedOut := s.approvals.request("pair", "Pair a Muse", detail, wait)
-	if !approved {
+	// Pairing is never-remember: fresh card every time, no rule can
+	// skip it. Deny+pause / ask-later are still offered.
+	g := s.gate(gateRequest{
+		Kind: "pair", Category: rules.CatPairing, Display: "Pair a Muse",
+		Detail: detail, Target: "key_fp=" + keyFP, Canonical: keyFP,
+		Timeout: wait, PromptWhenApprovalsOff: true,
+	})
+	if !g.approved() {
 		reason := "denied in tray"
 		msg := "pairing denied on the PC"
-		if timedOut {
+		if g.TimedOut {
 			reason = "confirmation timed out (denied)"
 			msg = "pairing confirmation timed out on the PC"
+		} else if g.Decision == rules.Snoozed {
+			reason = "snoozed in tray"
+			msg = "pairing snoozed on the PC; ask again later"
 		}
 		s.audit.Log("pair", "key_fp="+keyFP, reason)
-		writeErr(w, http.StatusForbidden, msg)
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok": false, "error": msg, "decision": string(g.Decision),
+		})
 		return
 	}
 	cfg := s.config()
@@ -1203,6 +1572,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "paired": true, "hostname": host, "roots": roots,
 		"version": version.Version, "client_key_fingerprint": keyFP,
+		"decision": string(rules.ApprovedOnce),
 	})
 }
 
@@ -1234,7 +1604,9 @@ func (s *Server) handlePairRevoke(w http.ResponseWriter, r *http.Request, _ []by
 // /v1/session/pending and POSTs /v1/session/result. Launch and
 // control_start always require a tray popup approval, even when
 // approvals_enabled is false. Screenshot content is never audited or
-// stored by the agent; type-text is audited by length only.
+// stored by the agent; type-text is audited by length only. Activity
+// updates (kind "activity", docs/CONTROL.md) drive the cursor
+// capsule during a control session; labels audit as length+hash.
 
 type inputAction struct {
 	Type   string `json:"type"` // move|click|drag|scroll|type|key|wait
@@ -1249,20 +1621,38 @@ type inputAction struct {
 	Combo  string `json:"combo,omitempty"` // e.g. "ctrl+s", "enter", "alt+tab"
 	Ms     int    `json:"ms,omitempty"`
 	Label  string `json:"label,omitempty"` // optional overlay caption, <=80 chars
-	Speed  string `json:"speed,omitempty"` // natural (default) | fast
+	Speed  string `json:"speed,omitempty"` // fast (default, work) | natural (demo)
 }
 
 type sessionRequest struct {
 	ID       string         `json:"id"`
-	Kind     string         `json:"kind"` // launch|control_start|control_stop|screenshot|input
+	Kind     string         `json:"kind"` // launch|control_start|control_stop|screenshot|input|activity
 	Path     string         `json:"path,omitempty"`
 	Args     []string       `json:"args,omitempty"`
 	Elevated bool           `json:"elevated,omitempty"`
 	Minutes  int            `json:"minutes,omitempty"`
 	Action   *inputAction   `json:"action,omitempty"`
 	Actions  []*inputAction `json:"actions,omitempty"`   // batch input, executed in order
-	Quality  int            `json:"quality,omitempty"`   // screenshot JPEG quality
-	MaxWidth int            `json:"max_width,omitempty"` // screenshot max width px
+	Quality  int            `json:"quality,omitempty"`   // screenshot JPEG quality (default 60)
+	MaxWidth int            `json:"max_width,omitempty"` // screenshot max width px (default 1280)
+	// Region crops the screenshot (screen px); IfChangedHash skips
+	// re-sending an unchanged frame; VerifyScreenshot captures one
+	// fast screenshot after a batch, in the same request.
+	Region           *screen.Region `json:"region,omitempty"`
+	IfChangedHash    string         `json:"if_changed_hash,omitempty"`
+	VerifyScreenshot bool           `json:"verify_screenshot,omitempty"`
+	// Text is the clipboard_write payload (never audited in clear).
+	Text string `json:"text,omitempty"`
+	// Preapproved: the agent already ran the consent gate (card or
+	// rule) for launch/control_start/exec_elevated/clipboard_write;
+	// the tray executes without a second card. Tray-local paths
+	// (voice) never set it, so their cards stay.
+	Preapproved bool   `json:"preapproved,omitempty"`
+	Decision    string `json:"decision,omitempty"`
+	// activity: capsule update for the control overlay.
+	ActivityState string `json:"activity_state,omitempty"`
+	ActivityLabel string `json:"activity_label,omitempty"`
+	ActivityClear bool   `json:"activity_clear,omitempty"`
 	// exec_elevated: command runs elevated via tray popup + UAC.
 	Command    string    `json:"command,omitempty"`
 	Cwd        string    `json:"cwd,omitempty"`
@@ -1285,6 +1675,13 @@ type sessionResult struct {
 	ScreenHeight     int     `json:"screen_height,omitempty"`
 	Scale            float64 `json:"scale,omitempty"` // image px per screen px
 	ControlExpiresAt int64   `json:"control_expires_at,omitempty"`
+	// Speed/frame metadata: ms per action, screenshot timing,
+	// unchanged-frame hash, crop geometry.
+	ActionMs  []int64        `json:"action_ms,omitempty"`
+	FrameHash string         `json:"frame_hash,omitempty"`
+	Unchanged bool           `json:"unchanged,omitempty"`
+	Region    *screen.Region `json:"region,omitempty"`
+	Decision  string         `json:"decision,omitempty"`
 	// exec_elevated result (exit code is meaningful even when 0).
 	ExitCode   int    `json:"exit_code"`
 	Stdout     string `json:"stdout,omitempty"`
@@ -1448,17 +1845,11 @@ func validCombo(combo string) bool {
 
 // validateLabel bounds the optional overlay caption: short, single
 // line, no control characters. It is shown on the user's screen and
-// audited, so it must never carry secrets or typed content.
+// audited (length + hash only), so it must never carry secrets or
+// typed content. Input-action labels stay <=80 chars; explicit
+// activity labels allow activity.MaxLabelRunes.
 func validateLabel(label string) error {
-	if len([]rune(label)) > 80 {
-		return fmt.Errorf("label too long (max 80 chars)")
-	}
-	for _, r := range label {
-		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("label contains control characters")
-		}
-	}
-	return nil
+	return activity.ValidateLabel(label, 80)
 }
 
 func validateInputAction(a *inputAction) error {
@@ -1468,11 +1859,11 @@ func validateInputAction(a *inputAction) error {
 	if err := validateLabel(a.Label); err != nil {
 		return err
 	}
-	switch a.Speed {
-	case "", "natural", "fast":
-	default:
-		return fmt.Errorf("invalid speed %q (natural|fast)", a.Speed)
+	speed, err := screen.NormalizeSpeed(a.Speed)
+	if err != nil {
+		return err
 	}
+	a.Speed = speed // fast is the default for work; natural = demo
 	coord := func(v int) bool { return v >= 0 && v <= 16384 }
 	switch a.Type {
 	case "move":
@@ -1520,6 +1911,27 @@ func validateInputAction(a *inputAction) error {
 	return nil
 }
 
+// validateInputBatch validates a whole batch up front (one
+// request, no screenshot between actions; verify once at the end
+// via verify_screenshot). Speed defaults to fast per action.
+func validateInputBatch(actions []*inputAction) error {
+	if len(actions) == 0 {
+		return fmt.Errorf("empty batch")
+	}
+	if len(actions) > 20 {
+		return fmt.Errorf("batch too large (max 20 actions)")
+	}
+	for i, a := range actions {
+		if a == nil {
+			return fmt.Errorf("batch action %d missing", i)
+		}
+		if err := validateInputAction(a); err != nil {
+			return fmt.Errorf("batch action %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 // auditDetail describes a session request without leaking content:
 // launch args and type-text are never audited.
 func sessionAuditDetail(req *sessionRequest) string {
@@ -1533,8 +1945,22 @@ func sessionAuditDetail(req *sessionRequest) string {
 			len(req.Command), req.TimeoutSec)
 	case "launch":
 		return fmt.Sprintf("launch %s elevated=%v", req.Path, req.Elevated)
+	case "clipboard_write":
+		sum := sha256.Sum256([]byte(req.Text))
+		return fmt.Sprintf("clipboard_write len=%d sha256=%s",
+			len(req.Text), hex.EncodeToString(sum[:])[:12])
+	case "screenshot":
+		region := "full"
+		if req.Region != nil {
+			region = fmt.Sprintf("%d,%d %dx%d", req.Region.X, req.Region.Y, req.Region.W, req.Region.H)
+		}
+		return fmt.Sprintf("screenshot region=%s max_width=%d quality=%d if_changed=%v",
+			region, req.MaxWidth, req.Quality, req.IfChangedHash != "")
 	case "control_start":
 		return fmt.Sprintf("control_start minutes=%d", req.Minutes)
+	case "activity":
+		return activity.AuditDetail(activity.State(req.ActivityState),
+			req.ActivityLabel, req.ActivityClear)
 	case "input":
 		if len(req.Actions) > 0 {
 			parts := make([]string, len(req.Actions))
@@ -1562,7 +1988,7 @@ func sessionAuditDetail(req *sessionRequest) string {
 			detail = fmt.Sprintf("input %s %d,%d", a.Type, a.X, a.Y)
 		}
 		if a.Label != "" {
-			detail += " label=" + strconv.Quote(a.Label)
+			detail += " " + activity.LabelAudit(a.Label)
 		}
 		return detail
 	default:
@@ -1571,19 +1997,26 @@ func sessionAuditDetail(req *sessionRequest) string {
 }
 
 type sessionClientReq struct {
-	Kind       string         `json:"kind"`
-	Path       string         `json:"path"`
-	Args       []string       `json:"args"`
-	Elevated   bool           `json:"elevated"`
-	Minutes    int            `json:"minutes"`
-	Action     *inputAction   `json:"action"`
-	Actions    []*inputAction `json:"actions"`
-	Quality    int            `json:"quality"`
-	MaxWidth   int            `json:"max_width"`
-	Command    string         `json:"command"`
-	Cwd        string         `json:"cwd"`
-	TimeoutSec int            `json:"timeout_sec"`
-	Reason     string         `json:"reason"`
+	Kind          string         `json:"kind"`
+	Path          string         `json:"path"`
+	Args          []string       `json:"args"`
+	Elevated      bool           `json:"elevated"`
+	Minutes       int            `json:"minutes"`
+	Action        *inputAction   `json:"action"`
+	Actions       []*inputAction `json:"actions"`
+	Quality       int            `json:"quality"`
+	MaxWidth      int            `json:"max_width"`
+	Region        *screen.Region `json:"region"`
+	IfChangedHash string         `json:"if_changed_hash"`
+	Verify        bool           `json:"verify_screenshot"`
+	Text          string         `json:"text"`
+	ActivityState string         `json:"activity_state"`
+	ActivityLabel string         `json:"activity_label"`
+	ActivityClear bool           `json:"activity_clear"`
+	Command       string         `json:"command"`
+	Cwd           string         `json:"cwd"`
+	TimeoutSec    int            `json:"timeout_sec"`
+	Reason        string         `json:"reason"`
 }
 
 func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []byte) {
@@ -1592,14 +2025,36 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []by
 		writeErr(w, http.StatusBadRequest, "bad json")
 		return
 	}
-	// Pause blocks session requests too, except control_stop.
-	if s.config().Paused && in.Kind != "control_stop" {
+	// Pause blocks session requests too, except control_stop and
+	// activity clear (hiding the capsule must always work).
+	activityClear := in.Kind == "activity" &&
+		(in.ActivityClear || strings.EqualFold(strings.TrimSpace(in.ActivityState), "clear"))
+	if s.config().Paused && in.Kind != "control_stop" && !activityClear {
 		s.audit.Log("session", in.Kind, "denied: paused")
 		writeErr(w, http.StatusLocked, "agent is paused")
 		return
 	}
 	req := &sessionRequest{Kind: in.Kind}
 	timeout := 30 * time.Second
+	// Consent gate result for kinds that card (launch, elevated,
+	// control_start, clipboard_write). The gate runs agent-side so
+	// exact-match rules apply; the tray then executes preapproved
+	// without a second card. Hard policy above/below still runs
+	// first: a rule never overrides roots/readonly/pause/denylist.
+	var gateRes *gateResult
+	runGate := func(gr gateRequest) bool {
+		g := s.gate(gr)
+		gateRes = &g
+		if !g.approved() {
+			s.audit.Log("session", gr.Display+": "+gr.Target,
+				g.errorText()+" decision="+string(g.Decision))
+			writeGateErr(w, http.StatusForbidden, g)
+			return false
+		}
+		req.Preapproved = true
+		req.Decision = string(g.Decision)
+		return true
+	}
 	switch in.Kind {
 	case "launch":
 		if s.config().Mode != "dev" {
@@ -1629,7 +2084,33 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []by
 			}
 		}
 		req.Path, req.Args, req.Elevated = path, in.Args, in.Elevated
-		timeout = 180 * time.Second // popup + possible UAC
+		// Elevated launch and .msi install are never-remember;
+		// a plain .exe launch may be remembered exactly
+		// (path + exact arguments).
+		category, display := rules.CatLaunch, "Launch in your session"
+		if in.Elevated {
+			category, display = rules.CatElevation, "Elevated launch"
+		} else if strings.EqualFold(filepath.Ext(path), ".msi") {
+			category, display = rules.CatInstall, "Install software (.msi)"
+		}
+		detail := path
+		target := path
+		if len(in.Args) > 0 {
+			detail += " " + strings.Join(in.Args, " ")
+			target = fmt.Sprintf("%s (+%d args)", path, len(in.Args))
+		}
+		if !runGate(gateRequest{
+			Kind: "launch", Category: category, Display: display,
+			Detail: detail, Target: target,
+			Canonical: path + "\x00" + strings.Join(in.Args, "\x00"),
+			Timeout:   180 * time.Second, PromptWhenApprovalsOff: true,
+		}) {
+			return
+		}
+		timeout = 30 * time.Second
+		if in.Elevated {
+			timeout = 180 * time.Second // UAC after the card
+		}
 	case "exec_elevated":
 		if s.config().Mode != "dev" {
 			s.audit.Log("exec_elevated", "", "denied: readonly mode")
@@ -1669,8 +2150,19 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []by
 		}
 		req.Command, req.Cwd, req.Reason = in.Command, checkedCwd, in.Reason
 		req.TimeoutSec = normalizeElevatedTimeout(in.TimeoutSec)
-		// Popup + UAC budget (180s) plus execution timeout + grace.
-		timeout = time.Duration(180+req.TimeoutSec+30) * time.Second
+		sum := sha256.Sum256([]byte(in.Command))
+		if !runGate(gateRequest{
+			Kind: "exec_elevated", Category: rules.CatElevation,
+			Display: "Elevated execution", Detail: in.Command,
+			Target: fmt.Sprintf("command sha256=%s len=%d cwd=%s",
+				hex.EncodeToString(sum[:])[:12], len(in.Command), checkedCwd),
+			Canonical: in.Command, Timeout: 180 * time.Second,
+			PromptWhenApprovalsOff: true,
+		}) {
+			return
+		}
+		// UAC budget plus execution timeout + grace (card already done).
+		timeout = time.Duration(150+req.TimeoutSec+30) * time.Second
 	case "control_start":
 		if s.config().Mode != "dev" {
 			s.audit.Log("session", "control_start", "denied: readonly mode")
@@ -1678,7 +2170,51 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []by
 			return
 		}
 		req.Minutes = normalizeControlMinutes(in.Minutes)
-		timeout = 120 * time.Second
+		s.screenMu.Lock()
+		known, allowed := s.screenKnown, s.screenAllowed
+		s.screenMu.Unlock()
+		if known && !allowed {
+			s.audit.Log("session", "control_start", "denied: screen control disabled in tray menu")
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"ok": false, "error": "screen control disabled in tray menu",
+				"decision": string(rules.DeniedOnce), "screen_control_allowed": false,
+			})
+			return
+		}
+		if !runGate(gateRequest{
+			Kind: "control_start", Category: rules.CatScreenStart,
+			Display:   "Screen control",
+			Detail:    fmt.Sprintf("Allow screen control for %d minutes?", req.Minutes),
+			Target:    fmt.Sprintf("screen control %d minutes", req.Minutes),
+			Canonical: fmt.Sprintf("minutes=%d", req.Minutes),
+			Timeout:   120 * time.Second, PromptWhenApprovalsOff: true,
+		}) {
+			return
+		}
+		timeout = 30 * time.Second
+	case "clipboard_write":
+		if s.config().Mode != "dev" {
+			s.audit.Log("session", "clipboard_write", "denied: readonly mode")
+			writeErr(w, http.StatusForbidden, "readonly mode")
+			return
+		}
+		if in.Text == "" || len(in.Text) > 10000 {
+			writeErr(w, http.StatusBadRequest, "clipboard text must be 1-10000 bytes")
+			return
+		}
+		req.Text = in.Text
+		sum := sha256.Sum256([]byte(in.Text))
+		if !runGate(gateRequest{
+			Kind: "clipboard_write", Category: rules.CatClipboardSet,
+			Display: "Set clipboard", Detail: in.Text,
+			Target: fmt.Sprintf("clipboard text len=%d sha256=%s",
+				len(in.Text), hex.EncodeToString(sum[:])[:12]),
+			Canonical: in.Text, Timeout: 120 * time.Second,
+			PromptWhenApprovalsOff: true,
+		}) {
+			return
+		}
+		timeout = 30 * time.Second
 	case "control_stop":
 		// No popup; clear agent-side immediately, tray ack is best-effort.
 		s.control.stop()
@@ -1688,32 +2224,54 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []by
 			writeErr(w, http.StatusForbidden, "no active control session")
 			return
 		}
-		if in.Kind == "screenshot" {
+		// Fast screenshot defaults (1280/q60); region crop and
+		// unchanged-frame hash are opt-in per request. The same
+		// options apply to a batch's verify screenshot.
+		applyShotOpts := func() bool {
 			if in.Quality != 0 && (in.Quality < 30 || in.Quality > 95) {
 				writeErr(w, http.StatusBadRequest, "quality must be 30-95")
-				return
+				return false
 			}
-			if in.MaxWidth != 0 && (in.MaxWidth < 640 || in.MaxWidth > 3840) {
-				writeErr(w, http.StatusBadRequest, "max_width must be 640-3840")
-				return
+			if in.MaxWidth != 0 && (in.MaxWidth < 320 || in.MaxWidth > 3840) {
+				writeErr(w, http.StatusBadRequest, "max_width must be 320-3840")
+				return false
+			}
+			if in.Region != nil {
+				if err := screen.ValidateRegion(*in.Region); err != nil {
+					writeErr(w, http.StatusBadRequest, err.Error())
+					return false
+				}
+			}
+			if in.IfChangedHash != "" {
+				if raw, err := hex.DecodeString(in.IfChangedHash); err != nil || len(raw) != 32 {
+					writeErr(w, http.StatusBadRequest, "if_changed_hash must be a SHA-256 hex string")
+					return false
+				}
 			}
 			req.Quality, req.MaxWidth = in.Quality, in.MaxWidth
+			if req.Quality == 0 {
+				req.Quality = screen.DefaultQuality
+			}
+			if req.MaxWidth == 0 {
+				req.MaxWidth = screen.DefaultMaxWidth
+			}
+			req.Region, req.IfChangedHash = in.Region, in.IfChangedHash
+			return true
+		}
+		if in.Kind == "screenshot" {
+			if !applyShotOpts() {
+				return
+			}
 		}
 		if in.Kind == "input" {
 			if len(in.Actions) > 0 {
-				if len(in.Actions) > 20 {
-					writeErr(w, http.StatusBadRequest, "batch too large (max 20 actions)")
+				if err := validateInputBatch(in.Actions); err != nil {
+					s.audit.Log("session", "input batch", "denied: "+err.Error())
+					writeErr(w, http.StatusBadRequest, err.Error())
 					return
 				}
-				for _, a := range in.Actions {
-					if err := validateInputAction(a); err != nil {
-						s.audit.Log("session", "input batch", "denied: "+err.Error())
-						writeErr(w, http.StatusBadRequest, err.Error())
-						return
-					}
-				}
 				req.Actions = in.Actions
-				timeout = 90 * time.Second // human-like motion + delays
+				timeout = 90 * time.Second // natural motion + waits, worst case
 			} else {
 				if err := validateInputAction(in.Action); err != nil {
 					s.audit.Log("session", "input", "denied: "+err.Error())
@@ -1722,7 +2280,44 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []by
 				}
 				req.Action = in.Action
 			}
+			if in.Verify {
+				// One request: batch, then one fast verify
+				// screenshot. No screenshot between actions.
+				if !applyShotOpts() {
+					return
+				}
+				req.VerifyScreenshot = true
+				timeout += 30 * time.Second
+			}
 		}
+	case "activity":
+		// Capsule update (docs/CONTROL.md). Setting activity needs
+		// an active control session — the capsule only exists
+		// inside one; clearing is always allowed. Short timeout:
+		// the tray polls every ~75ms during control, and a stale
+		// "Thinking" must never block Muse for long.
+		timeout = 5 * time.Second
+		if activityClear {
+			if in.ActivityLabel != "" {
+				writeErr(w, http.StatusBadRequest, "activity clear takes no label")
+				return
+			}
+			req.ActivityClear = true
+			break
+		}
+		state, label, err := activity.Validate(in.ActivityState, in.ActivityLabel)
+		if err != nil {
+			s.audit.Log("session", "activity", "denied: "+err.Error())
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if active, _ := s.control.active(time.Now()); !active {
+			s.audit.Log("session", activity.AuditDetail(state, label, false),
+				"denied: no active control session")
+			writeErr(w, http.StatusForbidden, "no active control session")
+			return
+		}
+		req.ActivityState, req.ActivityLabel = string(state), label
 	default:
 		writeErr(w, http.StatusBadRequest, "unknown session kind "+in.Kind)
 		return
@@ -1732,6 +2327,15 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []by
 	s.audit.Log("session_request", detail, "waiting for tray")
 	res, timedOut := s.sessions.submit(req, timeout)
 	if timedOut {
+		if in.Kind == "activity" && req.ActivityClear {
+			// Hiding the capsule is best-effort; the overlay also
+			// dies with the control session itself.
+			s.audit.Log("session", detail, "tray did not ack clear")
+			writeJSON(w, http.StatusOK, map[string]any{
+				"ok": true, "kind": "activity", "activity_clear": true, "tray_ack": false,
+			})
+			return
+		}
 		if in.Kind == "control_stop" {
 			s.audit.Log("session", detail, "stopped agent-side, tray did not ack")
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -1740,7 +2344,12 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []by
 			return
 		}
 		s.audit.Log("session", detail, "timed out waiting for tray (denied)")
-		writeErr(w, http.StatusGatewayTimeout, "session request timed out (tray not responding or not approved)")
+		out := map[string]any{"ok": false,
+			"error": "session request timed out (tray not responding or not approved)"}
+		if gateRes != nil {
+			addDecision(out, *gateRes)
+		}
+		writeJSON(w, http.StatusGatewayTimeout, out)
 		return
 	}
 	if !res.OK {
@@ -1766,10 +2375,17 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []by
 		if in.Kind == "screenshot" || in.Kind == "input" {
 			status = http.StatusBadGateway
 		}
-		writeErr(w, status, msg)
+		out := map[string]any{"ok": false, "error": msg}
+		if gateRes != nil {
+			addDecision(out, *gateRes)
+		}
+		writeJSON(w, status, out)
 		return
 	}
 	out := map[string]any{"ok": true, "kind": in.Kind}
+	if gateRes != nil {
+		addDecision(out, *gateRes)
+	}
 	switch in.Kind {
 	case "exec_elevated":
 		out["elevated"] = true
@@ -1784,7 +2400,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []by
 		out["path"] = req.Path
 		out["elevated"] = req.Elevated
 		out["pid"] = res.PID
-		s.audit.Log("session", detail, fmt.Sprintf("launched pid=%d", res.PID))
+		s.audit.Log("session", detail, fmt.Sprintf("launched pid=%d decision=%s", res.PID, req.Decision))
 	case "control_start":
 		until := time.Unix(res.ControlExpiresAt, 0)
 		if res.ControlExpiresAt <= time.Now().Unix() {
@@ -1799,14 +2415,48 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, body []by
 		out["control_active"] = false
 		out["tray_ack"] = true
 		s.audit.Log("session", detail, "control stopped")
+	case "clipboard_write":
+		out["duration_ms"] = res.DurationMs
+		s.audit.Log("session", detail, fmt.Sprintf("ok duration_ms=%d decision=%s",
+			res.DurationMs, req.Decision))
 	case "screenshot":
 		out["image_base64"] = res.ImageBase64
 		out["width"], out["height"] = res.Width, res.Height
 		out["screen_width"], out["screen_height"] = res.ScreenWidth, res.ScreenHeight
 		out["scale"] = res.Scale
-		s.audit.Log("session", detail, fmt.Sprintf("ok %dx%d screen=%dx%d scale=%.3f",
-			res.Width, res.Height, res.ScreenWidth, res.ScreenHeight, res.Scale))
+		out["frame_hash"] = res.FrameHash
+		out["unchanged"] = res.Unchanged
+		out["duration_ms"] = res.DurationMs
+		if res.Region != nil {
+			out["region"] = res.Region
+		}
+		s.audit.Log("session", detail, fmt.Sprintf(
+			"ok %dx%d screen=%dx%d scale=%.3f unchanged=%v duration_ms=%d",
+			res.Width, res.Height, res.ScreenWidth, res.ScreenHeight,
+			res.Scale, res.Unchanged, res.DurationMs))
 	case "input":
+		out["duration_ms"] = res.DurationMs
+		out["action_ms"] = res.ActionMs
+		if req.VerifyScreenshot {
+			out["verify"] = true
+			out["image_base64"] = res.ImageBase64
+			out["width"], out["height"] = res.Width, res.Height
+			out["screen_width"], out["screen_height"] = res.ScreenWidth, res.ScreenHeight
+			out["scale"] = res.Scale
+			out["frame_hash"] = res.FrameHash
+			out["unchanged"] = res.Unchanged
+			if res.Region != nil {
+				out["region"] = res.Region
+			}
+		}
+		s.audit.Log("session", detail, fmt.Sprintf(
+			"ok duration_ms=%d action_ms=%v verify=%v unchanged=%v",
+			res.DurationMs, res.ActionMs, req.VerifyScreenshot, res.Unchanged))
+	case "activity":
+		out["activity_clear"] = req.ActivityClear
+		if !req.ActivityClear {
+			out["activity_state"] = req.ActivityState
+		}
 		s.audit.Log("session", detail, "ok")
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1979,6 +2629,9 @@ func serve(cfgPath string) error {
 	mux.HandleFunc("/v1/exec", s.auth(false, "client", s.handleExec))
 	mux.HandleFunc("/v1/approvals", s.auth(true, "tray", s.handleApprovalsList))
 	mux.HandleFunc("/v1/approvals/decide", s.auth(true, "tray", s.handleApprovalsDecide))
+	mux.HandleFunc("/v1/rules", s.auth(true, "tray", s.handleRulesList))
+	mux.HandleFunc("/v1/rules/revoke", s.auth(true, "tray", s.handleRulesRevoke))
+	mux.HandleFunc("/v1/rules/clear-session", s.auth(true, "tray", s.handleRulesClearSession))
 	mux.HandleFunc("/v1/control", s.auth(true, "tray", s.handleControl))
 	// Session: client submits (pause checked in handler so control_stop
 	// still works while paused); tray polls and posts results.
@@ -1990,6 +2643,27 @@ func serve(cfgPath string) error {
 	mux.HandleFunc("/v1/session", s.auth(true, "client", s.handleSession))
 	mux.HandleFunc("/v1/session/pending", s.auth(true, "tray", s.handleSessionPending))
 	mux.HandleFunc("/v1/session/result", s.auth(true, "tray", s.handleSessionResult))
+	// Voice inbox: device (tray role) posts transcripts and picks
+	// up replies; paired Muse (client role) polls/acks/replies.
+	// All work while paused so Muse can answer "I'm paused" — the
+	// actions a transcript asks for still hit pause/consent gates.
+	mux.HandleFunc("/v1/voice/inbox", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			s.auth(true, "tray", s.handleVoiceInboxPost)(w, r)
+		} else {
+			s.auth(true, "client", s.handleVoiceInboxList)(w, r)
+		}
+	})
+	mux.HandleFunc("/v1/voice/ack", s.auth(true, "client", s.handleVoiceAck))
+	mux.HandleFunc("/v1/voice/reply", s.auth(true, "client", s.handleVoiceReply))
+	mux.HandleFunc("/v1/voice/replies", s.auth(true, "tray", s.handleVoiceReplies))
+	mux.HandleFunc("/v1/voice/delivered", s.auth(true, "tray", s.handleVoiceDelivered))
+	mux.HandleFunc("/v1/voice/cancel", s.auth(true, "tray", s.handleVoiceCancel))
+	mux.HandleFunc("/v1/voice/session/start", s.auth(true, "tray", s.handleVoiceSession("speaking")))
+	mux.HandleFunc("/v1/voice/session/partial", s.auth(true, "tray", s.handleVoiceSession("partial")))
+	mux.HandleFunc("/v1/voice/session/final", s.auth(true, "tray", s.handleVoiceSession("final")))
+	mux.HandleFunc("/v1/voice/session/cancel", s.auth(true, "tray", s.handleVoiceSession("cancelled")))
+	mux.HandleFunc("/v1/voice/wait", s.auth(true, "client", s.handleVoiceWait))
 
 	srv := &http.Server{
 		Addr:              addr,

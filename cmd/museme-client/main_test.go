@@ -288,3 +288,129 @@ func TestValidDeviceName(t *testing.T) {
 		}
 	}
 }
+
+func TestParseActivityArgs(t *testing.T) {
+	clear, err := parseActivityArgs([]string{"clear"})
+	if err != nil || clear["kind"] != "activity" || clear["activity_clear"] != true {
+		t.Fatalf("clear = %v %v", clear, err)
+	}
+	got, err := parseActivityArgs([]string{"-state", "thinking", "-label", "Navigate"})
+	if err != nil || got["activity_state"] != "thinking" || got["activity_label"] != "Navigate" {
+		t.Fatalf("thinking = %v %v", got, err)
+	}
+	got, err = parseActivityArgs([]string{"-label=Fill search box"})
+	if err != nil || got["activity_state"] != "working" || got["activity_label"] != "Fill search box" {
+		t.Fatalf("label-only = %v %v", got, err)
+	}
+	got, err = parseActivityArgs([]string{"-state=paused"})
+	if err != nil || got["activity_state"] != "paused" {
+		t.Fatalf("state-only = %v %v", got, err)
+	}
+	for _, bad := range [][]string{
+		{}, {"clear", "extra"}, {"thinking"}, {"-state"}, {"-state", "idle"},
+		{"-state", "thinking", "-label", "bad\nlabel"},
+		{"-label", strings.Repeat("x", 121)}, {"-bogus", "x"},
+	} {
+		if _, err := parseActivityArgs(bad); err == nil {
+			t.Errorf("parseActivityArgs(%v) accepted", bad)
+		}
+	}
+}
+
+func TestParseShotFlagsFastDefault(t *testing.T) {
+	f, rest, err := parseShotFlags([]string{"/tmp/s.jpg"})
+	if err != nil || f.quality != 60 || f.maxWidth != 1280 || len(rest) != 1 {
+		t.Fatalf("default = %+v %v %v", f, rest, err)
+	}
+	f, rest, err = parseShotFlags([]string{"-full", "-region", "10,20,300,200",
+		"-if-changed", "abc", "/tmp/s.jpg"})
+	if err != nil || f.quality != 85 || f.maxWidth != 1920 ||
+		f.region["w"] != 300 || f.ifChanged != "abc" || rest[0] != "/tmp/s.jpg" {
+		t.Fatalf("full/crop = %+v %v %v", f, rest, err)
+	}
+	f, _, err = parseShotFlags([]string{"-quality", "70", "-max-width", "800", "x.jpg"})
+	if err != nil || f.quality != 70 || f.maxWidth != 800 {
+		t.Fatalf("explicit = %+v %v", f, err)
+	}
+	for _, bad := range [][]string{
+		{"-quality", "10", "x"}, {"-region", "1,2,3", "x"},
+		{"-region", "0,0,0,5", "x"}, {"-max-width"},
+	} {
+		if _, _, err := parseShotFlags(bad); err == nil {
+			t.Errorf("parseShotFlags(%v) accepted", bad)
+		}
+	}
+}
+
+func TestDecisionLine(t *testing.T) {
+	for decision, want := range map[string]string{
+		"approved_once":    "approved_once",
+		"approved_by_rule": "approved_by_rule",
+		"denied_once":      "denied_once",
+		"denied_always":    "denied_always",
+		"snoozed":          "snoozed",
+	} {
+		line := decisionLine(map[string]any{"decision": decision})
+		if !strings.Contains(line, want) {
+			t.Errorf("decisionLine(%q) = %q", decision, line)
+		}
+	}
+	if decisionLine(map[string]any{}) != "" || decisionLine(nil) != "" {
+		t.Error("empty decision rendered")
+	}
+}
+
+func TestVoiceWaitFallbackOnly404(t *testing.T) {
+	if !isHTTPStatus(errString("HTTP 404: not found"), 404) {
+		t.Fatal("404 fallback")
+	}
+	if isHTTPStatus(errString("HTTP 401: bad signature"), 404) {
+		t.Fatal("auth must not fallback")
+	}
+}
+
+type errString string
+
+func (e errString) Error() string { return string(e) }
+
+func TestParseVoiceWaitArgs(t *testing.T) {
+	// Default: arm at latest, never replay old events.
+	sec, after, latest, err := parseVoiceWaitArgs(nil)
+	if err != nil || sec != 55 || after != 0 || !latest {
+		t.Fatalf("default = %d %d %v %v", sec, after, latest, err)
+	}
+	for _, tc := range []struct {
+		args    []string
+		sec     int
+		after   int64
+		latest  bool
+		wantErr bool
+	}{
+		{[]string{"600"}, 600, 0, true, false},
+		{[]string{"600", "14"}, 600, 14, false, false}, // positional cursor
+		{[]string{"600", "-after", "14"}, 600, 14, false, false},
+		{[]string{"-after", "14", "600"}, 600, 14, false, false},
+		{[]string{"--after=14"}, 55, 14, false, false},
+		{[]string{"-after=0"}, 55, 0, false, false}, // explicit replay
+		{[]string{"600", "-after", "latest"}, 600, 0, true, false},
+		{[]string{"latest"}, 55, 0, true, false},
+		{[]string{"0"}, 0, 0, false, true},
+		{[]string{"3601"}, 0, 0, false, true},
+		{[]string{"-after", "-1"}, 0, 0, false, true},
+		{[]string{"-after"}, 0, 0, false, true},
+		{[]string{"-bogus"}, 0, 0, false, true},
+		{[]string{"abc"}, 0, 0, false, true},
+	} {
+		sec, after, latest, err := parseVoiceWaitArgs(tc.args)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("parseVoiceWaitArgs(%v) accepted", tc.args)
+			}
+			continue
+		}
+		if err != nil || sec != tc.sec || after != tc.after || latest != tc.latest {
+			t.Errorf("parseVoiceWaitArgs(%v) = %d %d %v %v, want %d %d %v",
+				tc.args, sec, after, latest, err, tc.sec, tc.after, tc.latest)
+		}
+	}
+}

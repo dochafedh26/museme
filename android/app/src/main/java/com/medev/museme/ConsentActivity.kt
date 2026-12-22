@@ -7,7 +7,6 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -25,11 +24,14 @@ class ConsentActivity : Activity() {
     private var pendingId: String? = null
     private var shownAtMs: Long = 0L
     private var autoApprove: Boolean = false
+    private var autoChoice: ConsentChoice = ConsentChoice.APPROVE_ONCE
+    private var autoSurface: String = RuleEngine.SURFACE_ACTIVITY
+    private var ruleAuto: Boolean = false
     private lateinit var titleView: TextView
     private lateinit var detailView: TextView
     private lateinit var countdownView: TextView
-    private lateinit var approveButton: Button
-    private lateinit var denyButton: Button
+    private lateinit var choicesHost: LinearLayout
+    private var choicesView: ConsentChoicesView? = null
 
     private val tick = object : Runnable {
         override fun run() {
@@ -45,17 +47,25 @@ class ConsentActivity : Activity() {
             val guardDone = ConsentGuard.approveAllowed(
                 maxOf(shownAtMs, pending.createdMs), now,
             )
-            approveButton.isEnabled = guardDone
-            approveButton.alpha = if (guardDone) 1f else 0.45f
+            choicesView?.setGuardDone(guardDone)
+            if (ruleAuto) {
+                // A remembered rule already approved this exact
+                // thing; no card, no guard — just run the action
+                // with a foreground window and finish.
+                decideChoice(ConsentChoice.APPROVE_ONCE)
+                return
+            }
             if (autoApprove && guardDone) {
-                // User already tapped Approve in the notification
-                // shade; this activity exists so the approved action
+                // User already tapped an approve choice on the
+                // overlay card or in the notification shade; this
+                // activity exists so the approved action
                 // (launch/clipboard) runs with a foreground window.
-                decide(true)
+                // Shade auto-approve is always once-only.
+                decideChoice(autoChoice)
                 return
             }
             if (remainingSec <= 0) {
-                decide(false)
+                decideChoice(ConsentChoice.DENY_ONCE)
                 return
             }
             handler.postDelayed(this, 200)
@@ -83,7 +93,9 @@ class ConsentActivity : Activity() {
 
     @Deprecated("Framework back handling; deny is the safe default")
     override fun onBackPressed() {
-        decide(false)
+        // Back / Esc equivalent: always deny once, never approve,
+        // never create a rule.
+        decideChoice(ConsentChoice.DENY_ONCE)
     }
 
     private fun load(intent: Intent?) {
@@ -95,32 +107,53 @@ class ConsentActivity : Activity() {
         }
         pendingId = id
         autoApprove = intent?.getBooleanExtra(EXTRA_AUTO_APPROVE, false) == true
+        ruleAuto = intent?.getBooleanExtra(EXTRA_RULE_AUTO, false) == true
+        autoChoice = ConsentChoice.fromWire(
+            intent?.getStringExtra(EXTRA_CHOICE),
+        )?.takeIf { it.approved } ?: ConsentChoice.APPROVE_ONCE
+        autoSurface = intent?.getStringExtra(EXTRA_SURFACE)
+            ?: RuleEngine.SURFACE_ACTIVITY
         shownAtMs = System.currentTimeMillis()
         titleView.text = pending.title
         detailView.text = pending.detail
-        approveButton.isEnabled = false
-        approveButton.alpha = 0.45f
+        choicesHost.removeAllViews()
+        val choices = ConsentChoicesView(this, pending.rememberable) { choice ->
+            if (choice.approved && !ConsentGuard.approveAllowed(
+                    maxOf(shownAtMs, pending.createdMs),
+                    System.currentTimeMillis(),
+                )
+            ) {
+                return@ConsentChoicesView
+            }
+            decideChoice(choice)
+        }
+        choicesView = choices
+        choicesHost.addView(choices.root)
         handler.removeCallbacks(tick)
         handler.post(tick)
     }
 
-    private fun decide(approved: Boolean) {
+    private fun decideChoice(choice: ConsentChoice) {
         val id = pendingId ?: run {
             finish()
             return
         }
         val pending = ConsentManager.get(id)
-        val action = pending?.approvedAction
-        if (approved && pending != null && action != null) {
+        if (choice.approved && pending != null) {
             // Run while this activity is still the foreground window
-            // (background-activity-launch exemption for app launch).
-            try {
-                action()
-            } catch (e: Exception) {
-                pending.actionError = e.message ?: e.javaClass.simpleName
-            }
+            // (background-activity-launch exemption for app launch),
+            // exactly once even if surfaces race.
+            pending.runApprovedActionOnce()
         }
-        ConsentManager.decide(this, id, approved)
+        // Auto-approve carries the surface the user actually tapped
+        // (overlay choice creates its rule as overlay; shade is
+        // once-only). A direct tap here is the activity surface.
+        val surface = if (autoApprove || ruleAuto) {
+            autoSurface
+        } else {
+            RuleEngine.SURFACE_ACTIVITY
+        }
+        ConsentManager.decideChoice(this, id, choice, surface)
         finish()
     }
 
@@ -145,7 +178,7 @@ class ConsentActivity : Activity() {
         val detailScroll = ScrollView(this)
         detailScroll.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            Ui.dp(this, 320),
+            Ui.dp(this, 220),
         )
         detailScroll.addView(detailView)
         card.addView(detailScroll)
@@ -154,20 +187,25 @@ class ConsentActivity : Activity() {
         countdownView = Ui.body(this, "", muted = true)
         card.addView(countdownView)
 
-        approveButton = Ui.primaryButton(this, "Approve")
-        approveButton.setOnClickListener { decide(true) }
-        card.addView(approveButton)
+        choicesHost = LinearLayout(this)
+        choicesHost.orientation = LinearLayout.VERTICAL
+        card.addView(choicesHost)
 
-        denyButton = Ui.secondaryButton(this, "Deny")
-        denyButton.setOnClickListener { decide(false) }
-        card.addView(denyButton)
-
-        root.addView(card)
+        val scroll = ScrollView(this)
+        scroll.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        scroll.addView(card)
+        root.addView(scroll)
         setContentView(root)
     }
 
     companion object {
         const val EXTRA_ID = "consent_id"
         const val EXTRA_AUTO_APPROVE = "consent_auto_approve"
+        const val EXTRA_CHOICE = "consent_choice"
+        const val EXTRA_SURFACE = "consent_surface"
+        const val EXTRA_RULE_AUTO = "consent_rule_auto"
     }
 }

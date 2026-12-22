@@ -339,8 +339,22 @@ func TestSessionAuditDetailRedaction(t *testing.T) {
 	}}
 	detail = sessionAuditDetail(batch)
 	if strings.Contains(detail, "hunter2") || !strings.Contains(detail, "batch") ||
-		!strings.Contains(detail, "Clicking Install") {
-		t.Fatalf("batch audit wrong: %q", detail)
+		strings.Contains(detail, "Clicking Install") ||
+		!strings.Contains(detail, "label_len=16") ||
+		!strings.Contains(detail, "label_sha256=") {
+		t.Fatalf("batch audit wrong (labels audit as len+hash only): %q", detail)
+	}
+	act := &sessionRequest{Kind: "activity", ActivityState: "thinking",
+		ActivityLabel: "Navigate to hunter2 settings"}
+	detail = sessionAuditDetail(act)
+	if strings.Contains(detail, "hunter2") || strings.Contains(detail, "Navigate") ||
+		!strings.Contains(detail, "activity state=thinking") ||
+		!strings.Contains(detail, "label_sha256=") {
+		t.Fatalf("activity audit leaked label: %q", detail)
+	}
+	clear := &sessionRequest{Kind: "activity", ActivityClear: true}
+	if detail = sessionAuditDetail(clear); detail != "activity clear" {
+		t.Fatalf("activity clear audit = %q", detail)
 	}
 }
 

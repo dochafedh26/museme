@@ -167,13 +167,29 @@ verified, and neither is silent:
 2. **Exec as `museme`**: non-admin, but still code execution on the PC;
    a kernel/driver exploit chain from there is Windows' problem, not
    prevented here.
-3. **Consent fatigue**: popups only work if read. Approving by habit
-   defeats the main control for launch/elevated/control.
+3. **Consent fatigue**: popups only work if read. Flexible approval
+   (exact-match remembered rules, deny-always, snooze) reduces card
+   volume so the remaining cards matter; never-remember categories
+   still card every time. Residual: a remembered exact command is
+   only as safe as its exactness — same command, different context
+   (exec rules bind command+cwd; launch rules bind path+args).
 4. **Screenshot privacy**: control sessions send screen images to Muse;
    notifications and private windows included.
 5. **Availability**: a hostile tailnet peer can flood the port; the watchdog
    keeps the agent alive but this is not a DoS-hardened service.
-6. **Unsigned binaries** (rc1): releases ship `SHA256SUMS`; verify them.
+6. **Voice spoofing / false triggers** (v1.2 free-form inbox):
+   push-to-talk only, visible listening state, "Sent to Muse"
+   shows the transcript, cancel in tray menu. Voice never approves,
+   creates/uses rules, or elevates; a spoofed utterance can only
+   ask Muse to attempt something that still faces consent
+   cards/UAC/master toggles. Residual: someone in earshot during
+   your push-to-talk window can dictate an instruction Muse may
+   act on within already-approved scope (roots, remembered rules,
+   active control session) — review Muse's voice replies. Mic
+   privacy: local STT only, no cloud fallback, temp audio deleted,
+   transcript memory-only in the inbox (30-min expiry) and
+   hash-only in audit.
+7. **Unsigned binaries** (rc1): releases ship `SHA256SUMS`; verify them.
    Code signing is on the roadmap.
 
 ## Assumptions

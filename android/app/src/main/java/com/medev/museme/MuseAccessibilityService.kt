@@ -87,19 +87,23 @@ class MuseAccessibilityService : AccessibilityService() {
             // XML config still applies; detection degrades, not breaks.
         }
         AuditLog.get(this).log("accessibility", "service connected", "enabled")
+        // A session suspended for accessibility_off resumes here
+        // (still needs unlock + fresh capture consent).
+        ControlManager.onAccessibilityConnected(this)
     }
 
     override fun onUnbind(intent: android.content.Intent?): Boolean {
         if (instance === this) instance = null
-        // Input path gone: a control session without it must not linger.
-        ControlManager.stop(this, "accessibility service disabled")
+        // Input path gone: suspend (no input/screenshot) rather
+        // than kill; re-enabling + unlock + capture consent resumes.
+        ControlManager.onAccessibilityLost(this)
         AuditLog.get(this).log("accessibility", "service unbound", "disabled")
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         if (instance === this) instance = null
-        ControlManager.stop(this, "accessibility service destroyed")
+        ControlManager.onAccessibilityLost(this)
         super.onDestroy()
     }
 
@@ -121,7 +125,7 @@ class MuseAccessibilityService : AccessibilityService() {
         )
         if (PhysicalInputLogic.isPhysical(
                 event.eventType,
-                ControlManager.isActive(),
+                ControlManager.isControllable(),
                 now,
                 suppressPhysicalUntilMs,
                 category,

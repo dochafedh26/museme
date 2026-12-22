@@ -85,22 +85,38 @@ tray key cannot call client endpoints.
 | `POST /v1/session` | client | Session actions, discriminated by `kind`: `launch`, `exec_elevated`, `control_start`, `control_stop`, `screenshot`, `input`. Each is forwarded to the tray under the consent rules for that kind. |
 | `GET /v1/session/pending` | tray | Tray polls for session requests awaiting consent/execution. |
 | `POST /v1/session/result` | tray | Tray returns the outcome of a session request. |
-| `GET /v1/approvals` | tray | Pending sensitive-exec approvals. |
-| `POST /v1/approvals/decide` | tray | Approve/deny an approval. |
+| `GET /v1/approvals` | tray | Pending consent cards (exec/launch/clipboard/elevated/control/pair). |
+| `POST /v1/approvals/decide` | tray | Post a card choice (`approve_once`…`ask_later`); legacy boolean = once-only. |
+| `GET /v1/rules` | tray | Approval rules list + count/last-used (client cannot list/revoke). |
+| `POST /v1/rules/revoke` | tray | Revoke one rule (`{id}`) or all (`{all:true}`). |
+| `POST /v1/rules/clear-session` | tray | Tray-restart signal: drop session rules + snoozes. |
+| `POST /v1/voice/inbox` | tray | Post a free-form voice transcript for Muse (memory-only, 30-min expiry). |
+| `GET /v1/voice/inbox` | client | Muse polls pending/working voice requests. |
+| `POST /v1/voice/ack` / `reply` | client | Muse marks working / answers (transcript deleted on reply). |
+| `GET /v1/voice/replies` | tray | Undelivered replies + waiting/working counts. |
+| `POST /v1/voice/delivered` / `cancel` | tray | Confirm reply shown (deletes item) / cancel pending. |
 | `POST /v1/control` | tray | Set paused / mode / approvals-enabled / screen-control master toggle. |
 
 Request/response bodies are JSON. Errors are `{"error": "..."}` with an
 appropriate HTTP status; the client surfaces them verbatim and exits non-zero.
 
-### Sensitive-command approvals
+### Consent gate + flexible approval (v1.2)
 
-`POST /v1/exec` normally runs immediately. Commands matching the sensitive
-policy (e.g. touching services, registry, network configuration, credential
-stores, or paths outside the roots) instead create an approval request: the
-agent holds the HTTP request open while the tray shows the consent card with
-the exact command. Approve → the command runs and its output returns on the
-same request. Deny or timeout → `403`, audited. Approvals can be disabled in
-config, but the safe default is on and setup leaves them on.
+Sensitive `exec`, `launch`, `clipboard_write`, `exec_elevated`,
+`control_start` and pairing go through one agent-side gate. Hard
+policy runs first (roots/protected/denylist/readonly/pause); then
+exact-match remembered rules (`internal/rules`: category + path or
+SHA-256 of the exact target, no wildcards, local `rules.json`,
+session rules memory-only, always rules 30-day expiry, lifecycle
+hash-chained in audit); only then does the tray show the
+split-button card (approve once/session/always/1h/5 uses; deny
+once/always/+pause/later; 800 ms guard; Esc = deny once).
+Never-remember categories (elevation, delete, git push, screen
+start, pairing, credential, outside roots, install) always card.
+Responses carry `decision` (approved_once / approved_by_rule /
+denied_once / denied_always / snoozed). Approved session requests
+reach the tray `preapproved` and execute without a second card;
+tray-local paths (voice fast-path) never set that flag.
 
 ### Session requests
 
@@ -109,9 +125,11 @@ Anything that must happen on the desktop goes through `POST /v1/session`:
 1. Agent validates policy (not paused; not read-only for mutating kinds;
    launch path inside a root and an existing `.exe`/`.msi`; control master
    toggle on for `control_start`).
-2. The request is queued; the tray picks it up via `/v1/session/pending`
-   and shows the consent card (launch and elevated kinds always; control
-   start always; screenshot/input only inside an approved control session).
+2. Consent-gated kinds card agent-side first (above); the approved
+   request is queued preapproved and the tray picks it up via
+   `/v1/session/pending`. Screenshot/input only inside an approved
+   control session; fast defaults (1280/q60, fast motion), region
+   crop, unchanged-frame hash, batch + verify in one request.
 3. On approval the tray performs the action in the user's session —
    launching the process (elevated via `runas` → real UAC), running the
    elevated helper with output capture, or starting the control overlay —

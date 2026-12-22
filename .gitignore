@@ -18,6 +18,8 @@
 # Keys, pairing material, local config — never commit
 *.key
 *.pem
+*.keystore
+*.jks
 client.json
 config.json
 pairing*.txt

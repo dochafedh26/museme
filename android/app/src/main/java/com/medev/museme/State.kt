@@ -33,6 +33,8 @@ object Prefs {
     private const val KEY_SAF_URI = "saf_tree_uri"
     private const val KEY_SAF_NAME = "saf_tree_name"
     private const val KEY_CONTROL_ENABLED = "control_master_enabled"
+    private const val KEY_VOICE_LANGUAGE = "voice_language"
+    private const val KEY_VOICE_TTS_REPLY = "voice_tts_reply"
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
@@ -78,6 +80,39 @@ object Prefs {
 
     fun setControlEnabled(ctx: Context, enabled: Boolean) {
         prefs(ctx).edit().putBoolean(KEY_CONTROL_ENABLED, enabled).apply()
+    }
+
+    /**
+     * Pinned voice language ("en"/"fr"/"ar", v0.3.2). Null until
+     * the user picks one in the voice card; [VoiceLanguage.resolve]
+     * then defaults from the phone locale. Stored raw and
+     * normalized on read, so a stale value can never break voice.
+     */
+    fun voiceLanguage(ctx: Context): String? =
+        prefs(ctx).getString(KEY_VOICE_LANGUAGE, null)
+
+    fun setVoiceLanguage(ctx: Context, code: String) {
+        val normalized = VoiceLanguage.normalize(code) ?: return
+        prefs(ctx).edit().putString(KEY_VOICE_LANGUAGE, normalized).apply()
+    }
+
+    /** Effective pinned language for a voice session. */
+    fun effectiveVoiceLanguage(ctx: Context): String =
+        VoiceLanguage.resolve(
+            voiceLanguage(ctx),
+            java.util.Locale.getDefault().language,
+        )
+
+    /**
+     * Speak Muse's voice replies aloud with the phone's local
+     * TTS engine (v0.4.1). Default OFF; reply text never leaves
+     * the device for speech.
+     */
+    fun isVoiceTtsReplyEnabled(ctx: Context): Boolean =
+        prefs(ctx).getBoolean(KEY_VOICE_TTS_REPLY, false)
+
+    fun setVoiceTtsReplyEnabled(ctx: Context, enabled: Boolean) {
+        prefs(ctx).edit().putBoolean(KEY_VOICE_TTS_REPLY, enabled).apply()
     }
 
     fun safTreeUri(ctx: Context): String? = prefs(ctx).getString(KEY_SAF_URI, null)
@@ -281,11 +316,30 @@ object ConsentManager {
         /** Run by ConsentActivity on Approve, while it is still the
          *  foreground window (needed for background-launch exemption). */
         val approvedAction: (() -> Unit)?,
+        /** Exact thing being decided (v0.4.0 flexible approval).
+         *  Null / never-remember categories get Approve-once only. */
+        val target: RuleTarget? = null,
     ) {
         val latch = CountDownLatch(1)
         @Volatile var approved: Boolean = false
         @Volatile var decided: Boolean = false
         @Volatile var actionError: String? = null
+        @Volatile var choice: ConsentChoice = ConsentChoice.DENY_ONCE
+        @Volatile var surface: String = RuleEngine.SURFACE_ACTIVITY
+        /** Approved action runs exactly once, whichever surface. */
+        val actionClaimed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val rememberable: Boolean get() = target?.rememberable == true
+
+        fun runApprovedActionOnce() {
+            val action = approvedAction ?: return
+            if (!actionClaimed.compareAndSet(false, true)) return
+            try {
+                action()
+            } catch (e: Exception) {
+                actionError = e.message ?: e.javaClass.simpleName
+            }
+        }
     }
 
     private val pending = ConcurrentHashMap<String, Pending>()
@@ -300,12 +354,51 @@ object ConsentManager {
      * receiver. First decision wins; every other surface is torn
      * down. Returns false if already decided.
      */
-    fun decide(ctx: Context, id: String, approved: Boolean): Boolean {
+    fun decide(ctx: Context, id: String, approved: Boolean): Boolean =
+        decideChoice(
+            ctx, id,
+            if (approved) ConsentChoice.APPROVE_ONCE
+            else ConsentChoice.DENY_ONCE,
+            RuleEngine.SURFACE_ACTIVITY,
+        )
+
+    /**
+     * Record one card decision (v0.4.0). First decision wins.
+     * Remembered choices create their rule here, from the card
+     * surface that was tapped; notification/voice surfaces cannot
+     * create rules (the engine refuses them) and the shade only
+     * ever passes once-only choices. Deny+pause pauses the agent
+     * and stops any control session immediately.
+     */
+    fun decideChoice(
+        ctx: Context,
+        id: String,
+        choice: ConsentChoice,
+        surface: String,
+    ): Boolean {
         val p = pending[id] ?: return false
         synchronized(p) {
             if (p.decided) return false
             p.decided = true
-            p.approved = approved
+            p.approved = choice.approved
+            p.choice = choice
+            p.surface = surface
+        }
+        val appCtx = ctx.applicationContext
+        val target = p.target
+        if (target != null && choice.createsRule) {
+            ApprovalRuleStore.createFromChoice(appCtx, target, choice, surface)
+        }
+        if (target != null && choice == ConsentChoice.SNOOZE) {
+            ApprovalRuleStore.snooze(appCtx, target, surface)
+        }
+        if (choice == ConsentChoice.DENY_PAUSE) {
+            Prefs.setPaused(appCtx, true)
+            ControlManager.stop(appCtx, "agent paused from consent card (deny+pause)")
+            AuditLog.get(appCtx).log(
+                "control", "paused=true",
+                "set from consent card deny+pause title=${p.title}",
+            )
         }
         cancelNotification(ctx, id)
         ConsentOverlay.dismiss(id)
@@ -333,7 +426,14 @@ object ConsentManager {
         if (approved && !ConsentGuard.approveAllowed(p.createdMs, System.currentTimeMillis())) {
             return false
         }
-        return decide(ctx, id, approved)
+        // Shade actions are once-only, always: no rule can be
+        // created from the notification, whatever was tapped.
+        return decideChoice(
+            ctx, id,
+            if (approved) ConsentChoice.APPROVE_ONCE
+            else ConsentChoice.DENY_ONCE,
+            RuleEngine.SURFACE_NOTIFICATION,
+        )
     }
 
     /** Android 14+ gates FSI per-app; older versions allow it. */
@@ -348,7 +448,16 @@ object ConsentManager {
         return nm.areNotificationsEnabled()
     }
 
-    data class Outcome(val approved: Boolean, val timedOut: Boolean, val actionError: String?)
+    data class Outcome(
+        val approved: Boolean,
+        val timedOut: Boolean,
+        val actionError: String?,
+        /** approved_once|approved_by_rule|denied_once|denied_always|snoozed */
+        val resultType: String = ConsentResult.DENIED_ONCE,
+        val choice: ConsentChoice = ConsentChoice.DENY_ONCE,
+        val ruleId: String? = null,
+        val snoozedUntilMs: Long = 0L,
+    )
 
     /**
      * Block the calling (server) thread until the user decides.
@@ -361,13 +470,43 @@ object ConsentManager {
         title: String,
         detail: String,
         approvedAction: (() -> Unit)? = null,
+        target: RuleTarget? = null,
     ): Outcome {
         val appCtx = ctx.applicationContext
         requestLock.lock()
         try {
+            // Flexible approval (v0.4.0): an exact-match remembered
+            // rule decides without a card. Never-remember targets
+            // always fall through to the card. Voice never calls
+            // this with a rememberable target to skip consent, and
+            // the engine refuses voice-surface checks regardless.
+            if (target != null && target.rememberable) {
+                when (val check = ApprovalRuleStore.check(
+                    appCtx, target, RuleEngine.SURFACE_NETWORK,
+                )) {
+                    is RuleCheck.Deny -> return Outcome(
+                        approved = false, timedOut = false, actionError = null,
+                        resultType = ConsentResult.DENIED_ALWAYS,
+                        choice = ConsentChoice.DENY_ALWAYS,
+                        ruleId = check.rule.id,
+                    )
+                    is RuleCheck.Snoozed -> return Outcome(
+                        approved = false, timedOut = false, actionError = null,
+                        resultType = ConsentResult.SNOOZED,
+                        choice = ConsentChoice.SNOOZE,
+                        snoozedUntilMs = check.untilMs,
+                    )
+                    is RuleCheck.Allow -> return runRuleApproved(
+                        appCtx, title, detail, approvedAction, target, check.rule,
+                    )
+                    RuleCheck.Ask -> Unit // fall through to the card
+                }
+            }
             val id = UUID.randomUUID().toString()
             val now = System.currentTimeMillis()
-            val p = Pending(id, title, detail, now, now + TIMEOUT_MS, approvedAction)
+            val p = Pending(
+                id, title, detail, now, now + TIMEOUT_MS, approvedAction, target,
+            )
             pending[id] = p
             try {
                 val overlayGranted = ConsentOverlay.canDraw(appCtx)
@@ -412,14 +551,93 @@ object ConsentManager {
                     synchronized(p) { p.decided = true; p.approved = false }
                     cancelNotification(appCtx, id)
                     ConsentOverlay.dismiss(id)
-                    return Outcome(approved = false, timedOut = true, actionError = null)
+                    return Outcome(
+                        approved = false, timedOut = true, actionError = null,
+                        resultType = ConsentResult.DENIED_ONCE,
+                    )
                 }
-                return Outcome(p.approved, timedOut = false, actionError = p.actionError)
+                return Outcome(
+                    p.approved, timedOut = false, actionError = p.actionError,
+                    resultType = ConsentResult.forChoice(p.choice),
+                    choice = p.choice,
+                )
             } finally {
                 pending.remove(id)
             }
         } finally {
             requestLock.unlock()
+        }
+    }
+
+    /**
+     * A remembered allow rule approved this exact thing: no card,
+     * no notification. The action still needs a foreground window
+     * (clipboard focused-app rule, background-launch rules), so it
+     * runs inside a brief ConsentActivity trampoline — the same
+     * proven path as shade/overlay Approve, minus the decision.
+     * If the activity never runs (background-launch refused), the
+     * action is attempted directly as a best effort and any error
+     * is reported, never silently swallowed.
+     */
+    private fun runRuleApproved(
+        appCtx: Context,
+        title: String,
+        detail: String,
+        approvedAction: (() -> Unit)?,
+        target: RuleTarget,
+        rule: ApprovalRule,
+    ): Outcome {
+        if (approvedAction == null) {
+            return Outcome(
+                approved = true, timedOut = false, actionError = null,
+                resultType = ConsentResult.APPROVED_BY_RULE, ruleId = rule.id,
+            )
+        }
+        val id = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val p = Pending(id, title, detail, now, now + TIMEOUT_MS, approvedAction, target)
+        pending[id] = p
+        try {
+            var started = false
+            try {
+                appCtx.startActivity(
+                    Intent(appCtx, ConsentActivity::class.java)
+                        .putExtra(ConsentActivity.EXTRA_ID, id)
+                        .putExtra(ConsentActivity.EXTRA_AUTO_APPROVE, true)
+                        .putExtra(ConsentActivity.EXTRA_RULE_AUTO, true)
+                        .addFlags(
+                            Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                        ),
+                )
+                started = true
+            } catch (e: Exception) {
+                started = false
+            }
+            val decidedInTime = started &&
+                p.latch.await(10, TimeUnit.SECONDS)
+            if (!decidedInTime) {
+                // Activity did not run the action in time: claim it
+                // here (exactly-once) as a best effort.
+                p.runApprovedActionOnce()
+                synchronized(p) {
+                    p.decided = true
+                    p.approved = true
+                    p.choice = ConsentChoice.APPROVE_ONCE
+                }
+                AuditLog.get(appCtx).log(
+                    "consent_surface", "title=$title",
+                    "rule_auto_activity_timeout=true fallback=direct_action",
+                )
+            }
+            return Outcome(
+                approved = true, timedOut = false,
+                actionError = p.actionError,
+                resultType = ConsentResult.APPROVED_BY_RULE,
+                ruleId = rule.id,
+            )
+        } finally {
+            pending.remove(id)
         }
     }
 
@@ -469,14 +687,27 @@ object ConsentManager {
         } else {
             PendingIntent.getActivity(
                 ctx, p.id.hashCode() xor 0x0A991,
-                Intent(openIntent).putExtra(ConsentActivity.EXTRA_AUTO_APPROVE, true),
+                Intent(openIntent)
+                    .putExtra(ConsentActivity.EXTRA_AUTO_APPROVE, true)
+                    .putExtra(
+                        ConsentActivity.EXTRA_CHOICE,
+                        ConsentChoice.APPROVE_ONCE.wire,
+                    )
+                    .putExtra(
+                        ConsentActivity.EXTRA_SURFACE,
+                        RuleEngine.SURFACE_NOTIFICATION,
+                    ),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
         }
         val builder = Notification.Builder(ctx, CHANNEL_CONSENT)
             .setSmallIcon(R.drawable.ic_stat_museme)
             .setContentTitle(p.title)
-            .setContentText("MuseME is waiting for your decision (auto-deny in 120s)")
+            .setContentText(
+                "Muse is waiting for your decision (auto-deny in 120s). " +
+                    "Shade Approve/Deny are once-only; open the card for " +
+                    "session/always choices.",
+            )
             .setCategory(Notification.CATEGORY_CALL)
             .setPriority(Notification.PRIORITY_HIGH)
             .setVisibility(Notification.VISIBILITY_PUBLIC)

@@ -23,8 +23,8 @@ class ControlLogicTest {
     fun labelBounds() {
         assertNull(ControlLogic.validateLabel(""))
         assertNull(ControlLogic.validateLabel("Clicking Install"))
-        assertNull(ControlLogic.validateLabel("x".repeat(80)))
-        assertNotNull(ControlLogic.validateLabel("x".repeat(81)))
+        assertNull(ControlLogic.validateLabel("x".repeat(120)))
+        assertNotNull(ControlLogic.validateLabel("x".repeat(121)))
         assertNotNull(ControlLogic.validateLabel("two\nlines"))
         assertNotNull(ControlLogic.validateLabel("tab\there"))
     }
@@ -120,6 +120,12 @@ class ControlLogicTest {
         assertNotNull(ControlLogic.validateAction(InputAction("wait", ms = 10001)))
         assertNotNull(ControlLogic.validateAction(InputAction("wait", ms = -1)))
         assertNotNull(ControlLogic.validateAction(InputAction("teleport")))
+        assertNull(ControlLogic.validateAction(
+            InputAction("click", x = 1, y = 1, activityState = "thinking"),
+        ))
+        assertNotNull(ControlLogic.validateAction(
+            InputAction("click", x = 1, y = 1, activityState = "dancing"),
+        ))
         assertNotNull(
             ControlLogic.validateAction(
                 InputAction("click", x = 1, y = 1, speed = "warp"),
@@ -134,12 +140,13 @@ class ControlLogicTest {
         )
         assertEquals("input type len=14", detail)
         assertFalse(detail.contains("hunter2"))
-        assertEquals(
-            "input click 10,20 button=left count=1 label=\"Tap OK\"",
-            ControlLogic.auditDetail(
-                InputAction("click", x = 10, y = 20, label = "Tap OK"),
-            ),
+        val clickDetail = ControlLogic.auditDetail(
+            InputAction("click", x = 10, y = 20, label = "Tap OK"),
         )
+        assertTrue(clickDetail.startsWith(
+            "input click 10,20 button=left count=1 label_len=6 label_sha256=",
+        ))
+        assertFalse(clickDetail.contains("Tap OK"))
         assertEquals(
             "input key back",
             ControlLogic.auditDetail(InputAction("key", combo = "Back")),
@@ -152,10 +159,13 @@ class ControlLogicTest {
         assertNull(ControlLogic.validateScreenshot(60, 1280))
         assertNotNull(ControlLogic.validateScreenshot(29, 0))
         assertNotNull(ControlLogic.validateScreenshot(96, 0))
-        assertNotNull(ControlLogic.validateScreenshot(0, 639))
+        assertNotNull(ControlLogic.validateScreenshot(0, 319))
         assertNotNull(ControlLogic.validateScreenshot(0, 3841))
-        assertEquals(80, ControlLogic.screenshotQuality(0))
+        // Fast defaults (v0.4.0): 1280 wide, lower JPEG quality.
+        assertEquals(55, ControlLogic.screenshotQuality(0))
+        assertEquals(1280, ControlLogic.screenshotMaxWidth(0))
         assertEquals(60, ControlLogic.screenshotQuality(60))
+        assertEquals(1920, ControlLogic.screenshotMaxWidth(1920))
     }
 
     @Test

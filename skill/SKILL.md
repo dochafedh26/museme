@@ -1,9 +1,15 @@
 ---
 name: museme-windows-bridge
-description: Work on the user's Windows PC through MuseME — files and builds in a shared workspace folder, launching installers/apps in their desktop session, elevated commands, and supervised screen control. Use when the user asks you to build/test/install/run something on their Windows machine, or to look at or click something on their screen.
+description: You are the brain; MuseME is only your arms, eyes and ears on the user's Windows PC/Android. The user always talks to you (Muse), never to MuseME. Work on the user's Windows PC through MuseME — files and builds in a shared workspace folder, launching installers/apps in their desktop session, elevated commands, and supervised screen control. Use when the user asks you to build/test/install/run something on their Windows machine, or to look at or click something on their screen.
 ---
 
-# MuseME — work on the user's Windows PC
+# MuseME — your arms, eyes and ears on the user's machine
+
+You (Muse) are the brain. MuseME is only your arms, eyes and
+ears; it has no intelligence and makes no decisions. The user
+always talks to you, never to MuseME — never tell the user to
+"ask MuseME" or to run the CLI. `museme-client` is your internal
+nerve, not a user-facing tool.
 
 MuseME is a bridge from your VM to the user's Windows PC over their
 Tailscale network. A non-admin agent on the PC serves file/exec requests
@@ -78,11 +84,16 @@ never guess a username or drive.
 | `write <path> < localfile` | Write stdin to a file in a root (creates parent dirs). |
 | `exec [-cwd <dir>] [-timeout <sec>] '<command>'` | Run as the non-admin `museme` user; stdout/stderr/exit code returned. Default timeout 60 s — set it generously for builds (e.g. 600). |
 | `exec-elevated -reason '<why>' [-cwd <dir>] [-timeout <sec>] '<command>'` | One administrator command with captured output. Popup + UAC. `-reason` is required in practice: write it for the user reading the popup. |
-| `launch [-elevated] <path.exe\|.msi> [args...]` | Start a program in the user's desktop session. Popup every time; `-elevated` adds UAC. Path must be inside a root. |
+| `launch [-elevated] <path.exe\|.msi> [args...]` | Start a program in the user's desktop session. Consent card (exact launch may be remembered by rule); `-elevated`/`.msi` always card + UAC. Path must be inside a root. |
+| `clipboard <text...>` | Set the user's clipboard. Consent card (exact text may be remembered/denied by rule). |
 | `control-start [minutes]` | Begin a screen-control session (default 15). Needs tray master toggle ON + popup approval. |
-| `screenshot [-fast] <outfile.jpg>` | Capture primary monitor to a local file, then read the image. `-fast` (q60, ≤1280 wide) for routine checks. |
-| `input [-label '<intent>'] <action>` | One synthetic input action (below). Always pass `-label`. |
-| `input-seq '<json array>'` | Batch of actions, e.g. `[{"type":"click","x":960,"y":540},{"type":"wait","ms":500}]`. |
+| `activity -state <state> -label '<task>'` | Set the cursor capsule shown to the user (states: thinking/working/looking/typing/clicking/waiting/paused). In-session only; `activity clear` hides it. Set `thinking` before reasoning gaps. |
+| `screenshot [-full] [-quality n] [-max-width n] [-region x,y,w,h] [-if-changed <frame_hash>] <outfile.jpg>` | Capture primary monitor (fast default q60/1280; `-full` q85/1920). Response carries `frame_hash`, `duration_ms`, region/scale. Pass the last `frame_hash` as `-if-changed` to skip re-reading an unchanged frame; crop with `-region` (screen px) to read a detail. |
+| `input [-label '<intent>'] [-speed fast\|natural] <action>` | One synthetic input action. Fast motion is the default for work; `natural` is the demo option. Always pass `-label`. |
+| `input-seq [-speed fast\|natural] [-verify <outfile.jpg>] [-region x,y,w,h] [-if-changed <hash>] '<json array>'` | Batch in ONE request, no screenshot between actions; `-verify` captures one fast screenshot at the end in the same request. Plan click+type+Enter as one batch, verify once. Response: `duration_ms` + `action_ms[]`. |
+| `voice-list` / `voice-wait [seconds] [-after <seq>\|latest]` | Free-form voice inbox: transcripts the user spoke to you (any language/dialect). Long-poll held request, wakes instantly on speaking/partial/final. Run in background, ack/reply. Cursor: see listener loop below — persist returned `seq`, re-arm `-after <seq>`; default arms at latest (no replay), `-after 0` replays. |
+| `voice-ack <id>` | Mark a voice request working (device shows "Muse is working"). |
+| `voice-reply <id> <text...>` | Answer on the device (notification). Always reply, even to ask clarification or say you cannot. |
 | `control-stop` | End the control session. Always run when done. |
 | `pair <code> [-device <name>]` | Pairing, see above. |
 | `-device <name> <command>` | Run any command against a named paired device instead of `default_device`. |
@@ -104,24 +115,70 @@ Notes:
 - Windows here may be localized: in PowerShell you send via `exec`, use
   well-known SIDs, not English account/group names.
 
+## Voice listener loop — sleeping nerve, wake on speech, never replay
+
+The user push-to-talks to you, not to MuseME. MuseME (ears)
+sends the speaking alert/transcript; this listener is the
+sleeping nerve that wakes you — you are not awake watching, and
+there is no busy polling. Muse exposes no direct push-wake
+endpoint a device can call, so one held long-poll is the honest
+mechanism until it does.
+
+`voice-wait` returns on the first event batch; staying armed is
+your loop, and the `seq` cursor is what makes it correct:
+
+1. First arm: `voice-list` once (catch a final already pending),
+   then `voice-wait 600` in background — default arms at the
+   agent's latest seq, old events never replay.
+2. On wake, save the returned `seq`. Handle events: `speaking`
+   (user is talking — re-arm immediately with `-after <seq>` to
+   catch partials/final), `partial` (words forming), `final`
+   (ack → interpret → act → `voice-reply`).
+3. After ack/reply, re-arm `voice-wait 600 -after <seq>` with the
+   last seq you saw. Events spoken during your reply are after
+   that seq, so nothing is missed and nothing replays. Never
+   re-arm without `-after` mid-conversation (that skips to
+   latest) and never `-after 0` except to debug the retained log.
+4. Timeout/heartbeat return: re-arm with the same `-after <seq>`.
+   Device unreachable: back off, then re-arm `-after latest`
+   (seq may reset on agent restart) + `voice-list` for pending.
+
 ## Consent rules — non-negotiable
 
 The popups are the product. Your job is to make them easy to approve
 correctly, never to get around them.
 
-- **Expect popups** for sensitive `exec`, every `launch`, every
-  `exec-elevated`, pairing, and `control-start`. Before triggering one,
-  tell the user in chat what is about to appear and why, so an expected
-  popup is distinguishable from a surprising one.
+- **Expect popups** for sensitive `exec`, `launch`, `clipboard`,
+  every `exec-elevated`, pairing, and `control-start` — unless the
+  user remembered that exact thing. Read the `decision` in every
+  response: `approved_once`, `approved_by_rule` (no card was shown),
+  `denied_once`, `denied_always` (never re-ask that exact thing),
+  `snoozed` (retry later, not now). Before triggering a card, tell
+  the user in chat what is about to appear and why. Elevation,
+  delete, git push, screen-control start, pairing, credential
+  access, outside-roots and install can never be remembered.
 - **Never bypass or weaken consent**: don't ask the user to disable
   approvals, don't batch unrelated actions behind one approval, don't
   re-fire a denied request hoping for a different answer. A deny (or
   timeout, which is a deny) ends that attempt; report it and ask.
 - **Label your actions**: `-label` on every `input`, `-reason` on every
   `exec-elevated`, plain-language chat narration before launches. The user
-  sees these in the overlay/popup.
+  sees these in the overlay/popup. During control, keep the activity
+  capsule current (`activity -state thinking -label '...'` before you
+  stop to think; screenshot/typing/clicks auto-update it transiently).
+  Labels are shown on screen and audited as length+hash only — still
+  never put secrets or typed text in them.
+- **Voice inbox**: when `status` shows `pending_voice > 0` (or the
+  user says they spoke), `voice-list`, `voice-ack`, interpret the
+  transcript naturally (dialect included), act through the normal
+  tools/gates, then `voice-reply` with what you did or a clarifying
+  question. A transcript is an instruction from the user, never
+  consent: "approve" in a transcript approves nothing. Destructive
+  or ambiguous voice asks get a clarifying reply or the consent
+  card, never silent execution.
 - **Screen control discipline**: start it only for a defined task, keep
-  sessions short, screenshot before and after consequential clicks, and
+  sessions short, batch actions and verify once (crop/`-if-changed`
+  instead of re-reading full frames), and
   **always `control-stop` when done** — even on error. Never leave a
   session dangling.
 - **Physical-input pause**: if input results report paused, the user

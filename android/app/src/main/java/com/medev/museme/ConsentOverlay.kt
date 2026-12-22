@@ -7,9 +7,9 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -104,7 +104,7 @@ object ConsentOverlay {
         val detailScroll = ScrollView(ctx)
         detailScroll.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            Ui.dp(ctx, 280),
+            Ui.dp(ctx, 200),
         )
         detailScroll.addView(detailView)
         card.addView(detailScroll)
@@ -113,27 +113,59 @@ object ConsentOverlay {
         val countdownView = Ui.body(ctx, "", muted = true)
         card.addView(countdownView)
 
-        val approveButton = Ui.primaryButton(ctx, "Approve")
-        approveButton.isEnabled = false
-        approveButton.alpha = 0.45f
-        val denyButton = Ui.secondaryButton(ctx, "Deny")
-        card.addView(approveButton)
-        card.addView(denyButton)
-
         val shownAtMs = System.currentTimeMillis()
-        approveButton.setOnClickListener {
-            if (!ConsentGuard.approveAllowed(
-                    maxOf(shownAtMs, p.createdMs), System.currentTimeMillis(),
+        val choices = ConsentChoicesView(ctx, p.rememberable) { choice ->
+            if (choice.approved) {
+                if (!ConsentGuard.approveAllowed(
+                        maxOf(shownAtMs, p.createdMs),
+                        System.currentTimeMillis(),
+                    )
+                ) {
+                    return@ConsentChoicesView
+                }
+                onApprove(ctx, p, choice)
+            } else {
+                dismissOnMain(p.id)
+                ConsentManager.decideChoice(
+                    ctx, p.id, choice, RuleEngine.SURFACE_OVERLAY,
                 )
-            ) {
-                return@setOnClickListener
             }
-            onApprove(ctx, p)
         }
-        denyButton.setOnClickListener {
-            dismissOnMain(p.id)
-            ConsentManager.decide(ctx, p.id, approved = false)
+        // v0.4.1: exactly two buttons (Approve/Deny dropdowns),
+        // so the card stays short; the cap is just a backstop.
+        val choicesScroll = MaxHeightScrollView(ctx, Ui.dp(ctx, 420))
+        choicesScroll.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        )
+        choicesScroll.addView(choices.root)
+        card.addView(choicesScroll)
+
+        // Back = deny once (v0.4.1), same as the activity. The
+        // overlay window is focusable (below) so it receives the
+        // key; the listener sits on the card, the choices root
+        // and both buttons because key events land on whichever
+        // view holds focus. An open dropdown menu consumes the
+        // first Back to dismiss itself; the next Back denies.
+        val backDeny = android.view.View.OnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_BACK &&
+                event.action == KeyEvent.ACTION_UP
+            ) {
+                dismissOnMain(p.id)
+                ConsentManager.decideChoice(
+                    ctx, p.id, ConsentMenuLogic.backChoice,
+                    RuleEngine.SURFACE_OVERLAY,
+                )
+                true
+            } else {
+                false
+            }
         }
+        card.isFocusable = true
+        card.isFocusableInTouchMode = true
+        card.setOnKeyListener(backDeny)
+        choices.root.setOnKeyListener(backDeny)
+        for (button in choices.buttons) button.setOnKeyListener(backDeny)
 
         val displayWidth = wm.currentWindowMetrics.bounds.width()
         val width = minOf((displayWidth * 0.92).toInt(), Ui.dp(ctx, 480))
@@ -143,10 +175,12 @@ object ConsentOverlay {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             // Not touch-modal: touches outside the card pass through
             // to the app behind, so an ignored request never holds
-            // the phone hostage. Not focusable: no text input here,
-            // and the app behind keeps keyboard focus.
+            // the phone hostage. Focusable since v0.4.1 so Back
+            // reaches the card (deny once) and the Approve/Deny
+            // dropdown menus can take focus; the app behind loses
+            // key focus only while the card is up (bounded by the
+            // consent countdown).
             WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT,
         ).apply {
@@ -169,6 +203,7 @@ object ConsentOverlay {
         windowManager = wm
         rootView = card
         shownId = p.id
+        card.requestFocus()
 
         val ticker = object : Runnable {
             override fun run() {
@@ -184,13 +219,15 @@ object ConsentOverlay {
                 val guardDone = ConsentGuard.approveAllowed(
                     maxOf(shownAtMs, p.createdMs), now,
                 )
-                approveButton.isEnabled = guardDone
-                approveButton.alpha = if (guardDone) 1f else 0.45f
+                choices.setGuardDone(guardDone)
                 if (remainingSec <= 0) {
                     // ConsentManager's timeout also denies; deciding
                     // here just removes the card promptly.
                     dismissOnMain(p.id)
-                    ConsentManager.decide(ctx, p.id, approved = false)
+                    ConsentManager.decideChoice(
+                        ctx, p.id, ConsentChoice.DENY_ONCE,
+                        RuleEngine.SURFACE_OVERLAY,
+                    )
                     return
                 }
                 mainHandler.postDelayed(this, 200)
@@ -201,10 +238,16 @@ object ConsentOverlay {
         return true
     }
 
-    private fun onApprove(ctx: Context, p: ConsentManager.Pending) {
+    private fun onApprove(
+        ctx: Context,
+        p: ConsentManager.Pending,
+        choice: ConsentChoice,
+    ) {
         if (p.approvedAction == null) {
             dismissOnMain(p.id)
-            ConsentManager.decide(ctx, p.id, approved = true)
+            ConsentManager.decideChoice(
+                ctx, p.id, choice, RuleEngine.SURFACE_OVERLAY,
+            )
             return
         }
         // Launch/clipboard: hand off to ConsentActivity (foreground
@@ -219,6 +262,11 @@ object ConsentOverlay {
                 Intent(ctx, ConsentActivity::class.java)
                     .putExtra(ConsentActivity.EXTRA_ID, p.id)
                     .putExtra(ConsentActivity.EXTRA_AUTO_APPROVE, true)
+                    .putExtra(ConsentActivity.EXTRA_CHOICE, choice.wire)
+                    .putExtra(
+                        ConsentActivity.EXTRA_SURFACE,
+                        RuleEngine.SURFACE_OVERLAY,
+                    )
                     .addFlags(
                         Intent.FLAG_ACTIVITY_NEW_TASK or
                             Intent.FLAG_ACTIVITY_CLEAR_TOP,
@@ -227,13 +275,10 @@ object ConsentOverlay {
         } catch (e: Exception) {
             // Activity start refused despite the exemption: run the
             // action directly as a best effort, then decide.
-            try {
-                p.approvedAction.invoke()
-            } catch (actionError: Exception) {
-                p.actionError =
-                    actionError.message ?: actionError.javaClass.simpleName
-            }
-            ConsentManager.decide(ctx, p.id, approved = true)
+            p.runApprovedActionOnce()
+            ConsentManager.decideChoice(
+                ctx, p.id, choice, RuleEngine.SURFACE_OVERLAY,
+            )
         }
     }
 
@@ -270,5 +315,19 @@ object ConsentSurfacePolicy {
         uiForeground -> Primary.ACTIVITY
         overlayGranted -> Primary.OVERLAY
         else -> Primary.NOTIFICATION_ONLY
+    }
+}
+
+
+/** ScrollView that wraps content up to a maximum height. */
+class MaxHeightScrollView(
+    ctx: Context,
+    private val maxHeightPx: Int,
+) : ScrollView(ctx) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val capped = MeasureSpec.makeMeasureSpec(
+            maxHeightPx, MeasureSpec.AT_MOST,
+        )
+        super.onMeasure(widthMeasureSpec, capped)
     }
 }

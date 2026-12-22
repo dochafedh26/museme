@@ -1,9 +1,14 @@
 //go:build windows
 
 // Professional screen-control overlay: glowing frame around the
-// primary screen, top-center pill ("MuseME is controlling your screen"
-// + countdown + clickable red Stop), cursor halo, click ripples and an
-// action-label toast, in the style of browser-agent control banners.
+// primary screen, top-center pill ("Muse is controlling your screen"
+// + countdown + clickable red Stop), cursor halo, click ripples and
+// a floating activity capsule that follows the cursor with a smooth
+// lag (spinner, state + elapsed, task label; docs/CONTROL.md), in
+// the style of browser-agent control banners. The capsule replaced
+// the old bottom action-label toast. It is click-through and never
+// takes focus; Stop stays on the pill, because a stop button on a
+// cursor-following capsule would flee the user's own cursor.
 //
 // All overlay windows are layered, topmost, no-activate and
 // click-through except the pill's Stop segment (WM_NCHITTEST). They
@@ -23,6 +28,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"museme/internal/activity"
 )
 
 var (
@@ -76,36 +83,41 @@ type size struct{ cx, cy int32 }
 type blendFunc struct{ op, flags, alpha, format byte }
 
 type overlayState struct {
-	mu           sync.Mutex
-	visible      bool
-	fade         float64
-	fadingOut    bool
-	broken       bool
-	affinityOK   bool
-	label        string
-	labelUntil   time.Time
-	typingUntil  time.Time
-	lookingUntil time.Time
-	rippleX      int
-	rippleY      int
-	rippleStart  time.Time
-	hoverStop    bool
+	mu          sync.Mutex
+	visible     bool
+	fade        float64
+	fadingOut   bool
+	broken      bool
+	affinityOK  bool
+	rippleX     int
+	rippleY     int
+	rippleStart time.Time
+	hoverStop   bool
+	// Activity capsule (internal/activity state machine).
+	tracker  activity.Tracker
+	capX     float64 // eased capsule position
+	capY     float64
+	capInit  bool
+	capFade  float64
+	lastView activity.View
+	hasView  bool
+	lastTick time.Time
 }
 
 var ov = &overlayState{}
 
 var ovWin struct {
 	frameTop, frameBottom, frameLeft, frameRight uintptr
-	pill, halo, ripple, toast                    uintptr
+	pill, halo, ripple, capsule                  uintptr
 	created                                      bool
 }
 
 const (
-	pillW, pillH   = 620, 66
-	toastW, toastH = 580, 54
-	haloSize       = 88
-	rippleSize     = 220
-	frameStrip     = 28
+	pillW, pillH = 620, 66
+	capsuleH     = activity.CapsuleHeight
+	haloSize     = 88
+	rippleSize   = 220
+	frameStrip   = 28
 )
 
 func stopRect() rect { return rect{pillW - 118, 13, pillW - 14, pillH - 13} }
@@ -118,28 +130,45 @@ func overlayNotify() {
 	}
 }
 
-func overlaySetLabel(label string) {
-	if label == "" {
-		return
+// --- activity capsule state (any goroutine; rendering on tick) -----------
+
+// overlayActivityReset starts the capsule for a new control session.
+func overlayActivityReset() {
+	ov.tracker.Reset(time.Now())
+	overlayNotify()
+}
+
+// overlayActivityStop clears the capsule (control session ended).
+func overlayActivityStop() {
+	ov.tracker.Stop()
+}
+
+// overlayActivitySet applies an explicit Muse update
+// (kind "activity"); validated agent-side and again in the tray.
+func overlayActivitySet(state activity.State, label string) {
+	ov.tracker.SetExplicit(state, label, time.Now())
+	overlayNotify()
+}
+
+// overlayActivityClear hides the capsule until the next update.
+func overlayActivityClear() {
+	ov.tracker.Clear()
+	overlayNotify()
+}
+
+// overlayAutoActivity derives a transient capsule update from an
+// input/session action (screenshot=Looking, type=Typing,
+// click=label/Clicking, ...). It shows while the action runs;
+// overlayActivityLinger then lets it revert to the explicit base.
+func overlayAutoActivity(action, label string) {
+	if state, text, ok := activity.Derive(action, label); ok {
+		ov.tracker.SetTransient(state, text, time.Now(), 30*time.Second)
+		overlayNotify()
 	}
-	ov.mu.Lock()
-	ov.label = label
-	ov.labelUntil = time.Now().Add(2500 * time.Millisecond)
-	ov.mu.Unlock()
-	overlayNotify()
 }
 
-func overlayTyping() {
-	ov.mu.Lock()
-	ov.typingUntil = time.Now().Add(1200 * time.Millisecond)
-	ov.mu.Unlock()
-}
-
-func overlayLooking() {
-	ov.mu.Lock()
-	ov.lookingUntil = time.Now().Add(700 * time.Millisecond)
-	ov.mu.Unlock()
-	overlayNotify()
+func overlayActivityLinger() {
+	ov.tracker.LingerTransient(time.Now(), 900*time.Millisecond)
 }
 
 func overlayRipple(x, y int) {
@@ -174,7 +203,7 @@ func overlaySetVisibleForCapture(show bool) {
 
 func overlayWindows() []uintptr {
 	return []uintptr{ovWin.frameTop, ovWin.frameBottom, ovWin.frameLeft,
-		ovWin.frameRight, ovWin.pill, ovWin.halo, ovWin.ripple, ovWin.toast}
+		ovWin.frameRight, ovWin.pill, ovWin.halo, ovWin.ripple, ovWin.capsule}
 }
 
 func createOverlayWindow(hInstance uintptr, clickThrough bool) uintptr {
@@ -232,7 +261,7 @@ func ensureOverlayWindows() bool {
 	ovWin.pill = createOverlayWindow(hInstance, false) // Stop must click
 	ovWin.halo = createOverlayWindow(hInstance, true)
 	ovWin.ripple = createOverlayWindow(hInstance, true)
-	ovWin.toast = createOverlayWindow(hInstance, true)
+	ovWin.capsule = createOverlayWindow(hInstance, true) // click-through, no focus
 	for _, h := range overlayWindows() {
 		if h == 0 {
 			ov.mu.Lock()
@@ -259,7 +288,7 @@ func layoutOverlay() {
 	pos(ovWin.frameLeft, 0, 0, frameStrip, h)
 	pos(ovWin.frameRight, w-frameStrip, 0, frameStrip, h)
 	pos(ovWin.pill, (w-pillW)/2, 14, pillW, pillH)
-	pos(ovWin.toast, (w-toastW)/2, h-toastH-96, toastW, toastH)
+	pos(ovWin.capsule, -600, -600, 10, 10) // tick positions it; no flash at 0,0
 }
 
 // overlaySync runs on the message-loop thread.
@@ -304,7 +333,9 @@ func overlayHideNow() {
 	ov.visible = false
 	ov.fadingOut = false
 	ov.fade = 0
-	ov.label = ""
+	ov.capFade = 0
+	ov.capInit = false
+	ov.hasView = false
 	ov.mu.Unlock()
 }
 
@@ -550,9 +581,6 @@ func overlayTick() {
 		}
 	}
 	fade := ov.fade
-	label, labelUntil := ov.label, ov.labelUntil
-	typing := time.Now().Before(ov.typingUntil)
-	looking := time.Now().Before(ov.lookingUntil)
 	rippleX, rippleY, rippleStart := ov.rippleX, ov.rippleY, ov.rippleStart
 	ov.mu.Unlock()
 
@@ -568,6 +596,9 @@ func overlayTick() {
 	paused := now.Before(st.localPauseUntil)
 	pauseUntil := st.localPauseUntil
 	st.mu.Unlock()
+	ov.tracker.SetPaused(paused, now)
+	view, hasView := ov.tracker.Snapshot(now)
+	looking := hasView && view.State == activity.Looking
 
 	sw, sh := screenSize()
 	col := accentColor(paused)
@@ -604,19 +635,17 @@ func overlayTick() {
 			dotR = 6
 		}
 		c.disc(30, pillH/2, dotR, col.r, col.g, col.b, 255)
-		main := "MuseME is controlling your screen"
+		main := "Muse is controlling your screen"
 		sub := ""
 		switch {
 		case paused:
 			main = "Paused — your input"
 			sub = fmt.Sprintf("Resuming in %ds · move mouse to keep control",
 				int(time.Until(pauseUntil).Seconds())+1)
-		case looking:
-			sub = "Looking…"
-		case typing:
-			sub = "Typing…"
-		case label != "" && now.Before(labelUntil):
-			sub = label
+		case hasView:
+			sub = activity.TruncateLabel(fmt.Sprintf("%s (%s) · %s",
+				view.State.Title(), activity.FormatElapsed(view.Elapsed),
+				view.Label), 52)
 		}
 		if sub == "" {
 			c.text(main, 54, 0, 360, pillH, 19, true, 255, 255, 255, false, false)
@@ -669,20 +698,88 @@ func overlayTick() {
 		procShowWindow.Call(ovWin.ripple, swHide)
 	}
 
-	// Action-label toast.
-	if label != "" && now.Before(labelUntil) && !paused {
-		tc := newCanvas(toastW, toastH)
-		if tc != nil {
-			tc.roundedRect(0, 0, toastW, toastH, toastH/2, 26, 26, 30, 225)
-			tc.disc(30, toastH/2, 5, col.r, col.g, col.b, 255)
-			tc.text(label, 48, 0, toastW-70, toastH, 18, false, 255, 255, 255, false, false)
-			tc.present(ovWin.toast, (sw-toastW)/2, sh-toastH-96, fade)
-			tc.close()
-		}
-		procShowWindow.Call(ovWin.toast, swShowNoActivate)
-	} else {
-		procShowWindow.Call(ovWin.toast, swHide)
+	// Activity capsule: follows the cursor with eased lag, flips
+	// near edges, avoids the pill, fades in/out. Click-through and
+	// capture-excluded like every overlay window; a render failure
+	// here never affects control.
+	renderCapsule(view, hasView, int(pt.x), int(pt.y), sw, sh,
+		&activity.Rect{X: pillX, Y: pillY, W: pillW, H: pillH}, col, fade, now)
+}
+
+// renderCapsule draws one capsule frame. Runs on the message-loop
+// thread (overlayTick). Primary monitor, physical pixels.
+func renderCapsule(view activity.View, hasView bool, cursorX, cursorY, sw, sh int,
+	pill *activity.Rect, col rgb, fade float64, now time.Time) {
+	ov.mu.Lock()
+	dt := now.Sub(ov.lastTick)
+	ov.lastTick = now
+	if dt < 16*time.Millisecond {
+		dt = 16 * time.Millisecond
+	} else if dt > 100*time.Millisecond {
+		dt = 100 * time.Millisecond
 	}
+	if hasView {
+		ov.lastView, ov.hasView = view, true
+		if ov.capFade < 1 {
+			ov.capFade += 0.2
+			if ov.capFade > 1 {
+				ov.capFade = 1
+			}
+		}
+	} else if ov.capFade > 0 {
+		ov.capFade -= 0.2
+		if ov.capFade < 0 {
+			ov.capFade = 0
+		}
+	}
+	show := ov.hasView && ov.capFade > 0.02
+	draw := ov.lastView
+	capFade := ov.capFade
+	ov.mu.Unlock()
+	if !show {
+		procShowWindow.Call(ovWin.capsule, swHide)
+		ov.mu.Lock()
+		ov.capInit = false
+		ov.mu.Unlock()
+		return
+	}
+	capW := activity.CapsuleWidth(draw.Label)
+	if hasView {
+		tx, ty := activity.Place(cursorX, cursorY, sw, sh, capW, capsuleH, pill)
+		ov.mu.Lock()
+		if !ov.capInit {
+			ov.capX, ov.capY, ov.capInit = float64(tx), float64(ty), true
+		} else {
+			ov.capX = activity.Ease(ov.capX, float64(tx), dt)
+			ov.capY = activity.Ease(ov.capY, float64(ty), dt)
+		}
+		ov.mu.Unlock()
+	}
+	ov.mu.Lock()
+	x, y := int(ov.capX+0.5), int(ov.capY+0.5)
+	ov.mu.Unlock()
+
+	c := newCanvas(capW, capsuleH)
+	if c == nil {
+		return // non-fatal: capsule skipped this frame
+	}
+	defer c.close()
+	// Accent border + dark body.
+	c.roundedRect(0, 0, capW, capsuleH, capsuleH/2, col.r, col.g, col.b, 210)
+	c.roundedRect(2, 2, capW-2, capsuleH-2, capsuleH/2-2, 26, 26, 30, 242)
+	// Spinner: fading dot trail, amber while paused (col carries it).
+	for i := 0; i < activity.SpinnerDots; i++ {
+		angle, alpha := activity.SpinnerDot(i, now)
+		c.disc(29+11*math.Cos(angle), capsuleH/2+11*math.Sin(angle), 3,
+			col.r, col.g, col.b, uint8(255*alpha))
+	}
+	head := fmt.Sprintf("%s (%s)", draw.State.Title(),
+		activity.FormatElapsed(draw.Elapsed))
+	c.text(head, 54, 5, capW-66, 27, 17, true, 255, 255, 255, false, false)
+	label := activity.TruncateLabel(draw.Label, (capW-66)/7)
+	c.text(label, 54, 31, capW-66, 24, 15, false, 195, 195, 205, false, false)
+	c.present(ovWin.capsule, x, y, fade*capFade)
+	procShowWindow.Call(ovWin.capsule, swShowNoActivate)
 }
 
 func overlayWndProc(h uintptr, message uint32, wParam, lParam uintptr) uintptr {

@@ -12,6 +12,17 @@
 // stays disabled for the first 800ms with a progress fill while the
 // human reads. Deny is always active.
 //
+// Flexible approval (v1.2): consent cards for agent-gated requests
+// carry split options under the main buttons — Approve once
+// (default) / session / always / 1 hour / next 5 uses, and Deny
+// once (Esc) / deny always / deny+pause / ask later. Remembering
+// options render disabled for never-remember categories (elevation,
+// delete, git push, screen start, pairing, credential, outside
+// roots, install). The 800ms guard covers every approve choice;
+// Enter never approves. Voice, update and revoke cards stay
+// once-only (flexible=false): voice can never create a rule, and
+// the MessageBox fallback / balloon notification are once-only too.
+//
 // One reusable component serves every prompt type (sensitive exec,
 // launch normal/elevated, exec_elevated, control_start, pairing
 // confirmation, revoke confirmation); prompts
@@ -84,6 +95,10 @@ type promptSpec struct {
 	warning      string // accent-tinted warning line, may be ""
 	approveLabel string
 	denyLabel    string // default "Deny"
+	// flexible shows the split approve/deny options; rememberable
+	// enables the remembering ones (exact-match rules).
+	flexible     bool
+	rememberable bool
 	glyph        string
 	accent       rgb
 	timeout      time.Duration // countdown to auto-deny
@@ -117,7 +132,7 @@ var (
 
 type promptRequest struct {
 	spec  promptSpec
-	reply chan bool
+	reply chan string // approval choice, e.g. "approve_once"
 }
 
 var (
@@ -177,29 +192,41 @@ func promptUILoop(gen int64) {
 		promptActive.Store(true)
 		promptStartNs.Store(time.Now().UnixNano())
 		promptBeat()
-		approved := showPromptOnUI(req.spec)
+		choice := showPromptOnUI(req.spec)
 		promptActive.Store(false)
 		promptHwnd.Store(0)
-		req.reply <- approved
+		req.reply <- choice
 	}
 }
 
-func showPromptOnUI(spec promptSpec) bool {
-	if ok, decided := showPromptCustom(spec); decided {
-		return ok
+func showPromptOnUI(spec promptSpec) string {
+	if choice, decided := showPromptCustom(spec); decided {
+		return choice
 	}
 	// Custom window unavailable: never lose the consent gate.
+	// MessageBox fallback is once-only: it cannot create rules.
 	ret := messageBox(spec.fallbackText, spec.fallbackTitle,
 		mbYesNo|mbIconWarning|mbSetForeground|mbTopMost)
-	return ret == idYes
+	if ret == idYes {
+		return "approve_once"
+	}
+	return "deny_once"
 }
 
-// showPrompt enqueues FIFO and blocks until the human decides, the
-// countdown auto-denies, or the watchdog force-denies a stalled loop.
-// Returns true only on explicit Approve.
+// showPrompt is the once-only boolean form (voice, update, revoke,
+// tray-local confirmations). Flexible consent cards use
+// showPromptChoice.
 func showPrompt(spec promptSpec) bool {
+	return showPromptChoice(spec) == "approve_once"
+}
+
+// showPromptChoice enqueues FIFO and blocks until the human
+// decides, the countdown auto-denies, or the watchdog force-denies
+// a stalled loop. Returns the approval choice string; anything
+// other than an explicit approve choice is a denial.
+func showPromptChoice(spec promptSpec) string {
 	ensurePromptUI()
-	req := &promptRequest{spec: spec, reply: make(chan bool, 1)}
+	req := &promptRequest{spec: spec, reply: make(chan string, 1)}
 	promptQ.Push(req)
 	select {
 	case promptNotify <- struct{}{}:
@@ -213,8 +240,8 @@ func showPrompt(spec promptSpec) bool {
 	defer tick.Stop()
 	for {
 		select {
-		case approved := <-req.reply:
-			return approved
+		case choice := <-req.reply:
+			return choice
 		case now := <-tick.C:
 			start := time.Unix(0, promptStartNs.Load())
 			beat := time.Unix(0, promptBeatNs.Load())
@@ -233,14 +260,26 @@ func showPrompt(spec promptSpec) bool {
 				promptUIAlive.Store(false)
 				promptActive.Store(false)
 				ensurePromptUI()
-				return false
+				return "deny_once"
 			}
 			if now.After(deadline) {
 				popupLog("watchdog: prompt %q exceeded overall deadline, force-deny", spec.title)
-				return false
+				return "deny_once"
 			}
 		}
 	}
+}
+
+// promptButton is one clickable choice on the card. Approve
+// choices are guard-disabled for the first 800ms; disabled buttons
+// (remembering options on never-remember cards) never fire.
+type promptButton struct {
+	choice  string
+	label   string
+	approve bool
+	enabled bool
+	small   bool
+	r       rect
 }
 
 type promptState struct {
@@ -255,15 +294,19 @@ type promptState struct {
 	start    time.Time
 	deadline time.Time
 	decided  bool
-	result   bool
-	hover    int // -1 none, 0 deny, 1 approve
+	result   string // approval choice
+	hover    int    // button index, -1 none
 	pressed  int
-	focus    int // 0 deny (initial), 1 approve
-	denyRect rect
-	apprRect rect
-	codeText string
-	bodyText string
-	lastSec  int // last rendered countdown second (render throttle)
+	focus    int // button index; starts on Deny once (0)
+	buttons  []promptButton
+	// Caption Y positions for the split-option rows (flexible only).
+	approveCapY int
+	denyCapY    int
+	dropdown    int // -1 none, 0 deny menu, 1 approve menu
+	menu        []promptButton
+	codeText    string
+	bodyText    string
+	lastSec     int // last rendered countdown second (render throttle)
 }
 
 var (
@@ -274,8 +317,13 @@ var (
 
 func (p *promptState) s(v float64) int { return int(v*p.scale + 0.5) }
 
-// layout computes window size and button rects from content. Code and
-// body are pre-wrapped with the pure helpers so height is exact.
+// optionsHeight reserves dropdown menu space under two buttons.
+func (p *promptState) optionsHeight() int {
+	if !p.spec.flexible {
+		return 0
+	}
+	return p.s(5*38 + 14)
+}
 func (p *promptState) layout() {
 	sw, sh := screenSize()
 	p.margin = p.s(28)
@@ -284,15 +332,13 @@ func (p *promptState) layout() {
 		cardW = sw - p.s(40)
 	}
 	innerW := cardW - p.s(48)
-	// Monospace advance ~0.55em at 14px; body ~0.48em at 15px.
 	codeChars := int(float64(innerW-p.s(28)) / (14 * p.scale * 0.55))
 	bodyChars := int(float64(innerW) / (15 * p.scale * 0.48))
 	codeLines := popup.CapLines(popup.Wrap(p.spec.code, codeChars), 10)
 	p.codeText = strings.Join(codeLines, "\n")
 	bodyLines := popup.CapLines(popup.Wrap(p.spec.body, bodyChars), 6)
 	p.bodyText = strings.Join(bodyLines, "\n")
-
-	h := p.s(24) + p.s(52) // top pad + header
+	h := p.s(24) + p.s(52)
 	if p.spec.subtitle != "" {
 		h += p.s(22)
 	}
@@ -310,7 +356,7 @@ func (p *promptState) layout() {
 	if p.spec.warning != "" {
 		h += p.s(24) + p.s(8)
 	}
-	h += p.s(16) + p.s(46) + p.s(24) // gap + buttons + bottom pad
+	h += p.s(16) + p.s(46) + p.optionsHeight() + p.s(24)
 	cardH := h
 	if cardH > sh-p.s(60) {
 		cardH = sh - p.s(60)
@@ -319,16 +365,74 @@ func (p *promptState) layout() {
 	p.winH = cardH + 2*p.margin
 	p.winX = (sw - p.winW) / 2
 	p.winY = (sh - p.winH) / 2
-
-	btnY := p.margin + cardH - p.s(24) - p.s(46)
-	btnW := p.s(168)
-	p.denyRect = rect{int32(p.margin + p.s(24)), int32(btnY),
-		int32(p.margin + p.s(24) + btnW), int32(btnY + p.s(46))}
-	p.apprRect = rect{int32(p.margin + cardW - p.s(24) - btnW), int32(btnY),
-		int32(p.margin + cardW - p.s(24)), int32(btnY + p.s(46))}
+	denyLabel := p.spec.denyLabel
+	if denyLabel == "" {
+		denyLabel = "Deny"
+	}
+	approveLabel := p.spec.approveLabel
+	if approveLabel == "" {
+		approveLabel = "Approve"
+	}
+	if p.spec.flexible {
+		denyLabel += "  \u25be"
+		approveLabel += "  \u25be"
+	}
+	x0 := p.margin + p.s(24)
+	btnY := p.margin + cardH - p.s(24) - p.optionsHeight() - p.s(46)
+	btnW := p.s(190)
+	p.buttons = []promptButton{
+		{choice: "deny_once", label: denyLabel, enabled: true, r: rect{int32(x0), int32(btnY), int32(x0 + btnW), int32(btnY + p.s(46))}},
+		{choice: "approve_once", label: approveLabel, approve: true, enabled: true, r: rect{int32(p.margin + cardW - p.s(24) - btnW), int32(btnY), int32(p.margin + cardW - p.s(24)), int32(btnY + p.s(46))}},
+	}
 }
 
-func showPromptCustom(spec promptSpec) (approved, decided bool) {
+// buttonAt returns the enabled button index at (x,y), or -1.
+func (p *promptState) menuItems() []promptButton {
+	if p.dropdown < 0 {
+		return nil
+	}
+	rem := p.spec.rememberable
+	var items []promptButton
+	if p.dropdown == 1 {
+		items = []promptButton{
+			{choice: "approve_once", label: "Approve once", approve: true, enabled: true, small: true},
+			{choice: "approve_session", label: "Approve for this session", approve: true, enabled: rem, small: true},
+			{choice: "approve_always", label: "Always allow this exact thing", approve: true, enabled: rem, small: true},
+			{choice: "approve_limited_1h", label: "Approve for 1 hour", approve: true, enabled: rem, small: true},
+			{choice: "approve_limited_uses", label: "Approve next 5 uses", approve: true, enabled: rem, small: true},
+		}
+	} else {
+		items = []promptButton{
+			{choice: "deny_once", label: "Deny once", enabled: true, small: true},
+			{choice: "deny_always", label: "Deny always this exact thing", enabled: rem, small: true},
+			{choice: "deny_pause", label: "Deny + pause Muse", enabled: true, small: true},
+			{choice: "ask_later", label: "Ask me later", enabled: true, small: true},
+		}
+	}
+	base := p.buttons[p.dropdown]
+	w := p.s(300)
+	x0 := int(base.r.right) - w
+	y := int(base.r.bottom) + p.s(8)
+	for i := range items {
+		items[i].r = rect{int32(x0), int32(y + i*p.s(38)), int32(x0 + w), int32(y + (i+1)*p.s(38))}
+	}
+	return items
+}
+func (p *promptState) buttonAt(x, y int) int {
+	for i, b := range p.menuItems() {
+		if b.enabled && inRect(b.r, x, y) {
+			return 100 + i
+		}
+	}
+	for i, b := range p.buttons {
+		if b.enabled && inRect(b.r, x, y) {
+			return i
+		}
+	}
+	return -1
+}
+
+func showPromptCustom(spec promptSpec) (choice string, decided bool) {
 	// Runs ONLY on the dedicated prompt UI thread (promptUILoop
 	// holds LockOSThread). Drain any stale WM_QUIT a previous
 	// prompt may have left in this thread's queue: a leftover quit
@@ -357,10 +461,10 @@ func showPromptCustom(spec promptSpec) (approved, decided bool) {
 		classOK = ret != 0
 	})
 	if !classOK {
-		return false, false
+		return "", false
 	}
 
-	p := &promptState{spec: spec, hover: -1, pressed: -1, focus: 0, scale: 1}
+	p := &promptState{spec: spec, hover: -1, pressed: -1, focus: 0, scale: 1, dropdown: -1}
 	// DPI: process is DPI-aware; scale from the primary monitor via
 	// a probe window is overkill — GetDpiForWindow needs an HWND, so
 	// create at scale 1, read DPI, relayout before showing.
@@ -372,7 +476,7 @@ func showPromptCustom(spec promptSpec) (approved, decided bool) {
 		wsPopup, uintptr(p.winX), uintptr(p.winY),
 		uintptr(p.winW), uintptr(p.winH), 0, 0, hInstance, 0)
 	if h == 0 {
-		return false, false
+		return "", false
 	}
 	p.hwnd = h
 	promptHwnd.Store(h)
@@ -433,20 +537,23 @@ func showPromptCustom(spec promptSpec) (approved, decided bool) {
 	}
 	if !p.decided {
 		// Message loop died without a decision: deny, never approve.
-		return false, true
+		return "deny_once", true
 	}
 	return p.result, true
 }
 
-func (p *promptState) decide(approve bool) {
+// decideChoice records a card choice. Every approve choice is
+// guard-disabled for the first 800ms; deny choices always work.
+func (p *promptState) decideChoice(choice string) {
 	if p.decided {
 		return
 	}
-	if approve && !popup.ApproveEnabled(p.start, time.Now()) {
+	if strings.HasPrefix(choice, "approve") &&
+		!popup.ApproveEnabled(p.start, time.Now()) {
 		return // anti-click-through guard still running
 	}
 	p.decided = true
-	p.result = approve
+	p.result = choice
 	procKillTimer.Call(p.hwnd, popupTimerID)
 	procDestroyWindow.Call(p.hwnd)
 	// NO PostQuitMessage: it poisons this thread's queue and the
@@ -469,7 +576,7 @@ func promptWndProc(h uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		promptBeat()
 		now := time.Now()
 		if now.After(p.deadline) {
-			p.decide(false) // auto-deny, identical to MessageBox timeout
+			p.decideChoice("deny_once") // auto-deny, identical to MessageBox timeout
 			return 0
 		}
 		// Render only when something visible changed: countdown
@@ -486,13 +593,13 @@ func promptWndProc(h uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		p.render()
 		return 0
 	case wmClose:
-		p.decide(false)
+		p.decideChoice("deny_once")
 		return 0
 	case wmSetCursor:
 		var pt point
 		procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 		x, y := int(pt.x)-p.winX, int(pt.y)-p.winY
-		if inRect(p.denyRect, x, y) || inRect(p.apprRect, x, y) {
+		if p.buttonAt(x, y) >= 0 {
 			hand, _, _ := procLoadCursorW.Call(0, idcHand)
 			procSetCursor.Call(hand)
 			return 1
@@ -500,12 +607,7 @@ func promptWndProc(h uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmMouseMove:
 		x := int(int16(lParam & 0xffff))
 		y := int(int16((lParam >> 16) & 0xffff))
-		hover := -1
-		if inRect(p.denyRect, x, y) {
-			hover = 0
-		} else if inRect(p.apprRect, x, y) {
-			hover = 1
-		}
+		hover := p.buttonAt(x, y)
 		if hover != p.hover {
 			p.hover = hover
 			p.render()
@@ -514,10 +616,8 @@ func promptWndProc(h uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmLButtonDown:
 		x := int(int16(lParam & 0xffff))
 		y := int(int16((lParam >> 16) & 0xffff))
-		if inRect(p.denyRect, x, y) {
-			p.pressed, p.focus = 0, 0
-		} else if inRect(p.apprRect, x, y) {
-			p.pressed, p.focus = 1, 1
+		if idx := p.buttonAt(x, y); idx >= 0 {
+			p.pressed, p.focus = idx, idx
 		}
 		procSetCapture.Call(h)
 		p.render()
@@ -528,10 +628,28 @@ func promptWndProc(h uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		procReleaseCapture.Call()
 		pressed := p.pressed
 		p.pressed = -1
-		if pressed == 0 && inRect(p.denyRect, x, y) {
-			p.decide(false)
-		} else if pressed == 1 && inRect(p.apprRect, x, y) {
-			p.decide(true) // guard inside decide()
+		if pressed >= 100 {
+			items := p.menuItems()
+			if pressed-100 < len(items) && inRect(items[pressed-100].r, x, y) {
+				p.decideChoice(items[pressed-100].choice)
+			}
+			p.render()
+		} else if pressed >= 0 && pressed < len(p.buttons) &&
+			inRect(p.buttons[pressed].r, x, y) {
+			// Arrow zone (right 44px) toggles dropdown; main area = once.
+			if p.spec.flexible && x > int(p.buttons[pressed].r.right)-p.s(44) {
+				if p.dropdown == pressed {
+					p.dropdown = -1
+				} else {
+					p.dropdown = pressed
+				}
+				p.render()
+				return 0
+			}
+			p.decideChoice(p.buttons[pressed].choice) // guard inside
+			if !p.decided {
+				p.render() // guard still running: stay open
+			}
 		} else {
 			p.render()
 		}
@@ -539,12 +657,25 @@ func promptWndProc(h uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case wmKeyDown:
 		switch wParam {
 		case vkEscape:
-			p.decide(false)
+			p.decideChoice("deny_once") // Esc always = deny once
 		case vkTab:
-			p.focus = 1 - p.focus
+			// Cycle enabled buttons only, starting from Deny once.
+			for i := 1; i <= len(p.buttons); i++ {
+				next := (p.focus + i) % len(p.buttons)
+				if p.buttons[next].enabled {
+					p.focus = next
+					break
+				}
+			}
 			p.render()
 		case vkSpace:
-			p.decide(p.focus == 1)
+			if p.focus >= 0 && p.focus < len(p.buttons) &&
+				p.buttons[p.focus].enabled {
+				p.decideChoice(p.buttons[p.focus].choice)
+				if !p.decided {
+					p.render()
+				}
+			}
 		case vkReturn:
 			// Enter intentionally ignored: Approve must be a
 			// deliberate click (or Tab+Space), never a habit key.
@@ -668,12 +799,14 @@ func (p *promptState) render() {
 			dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
 	}
 
-	denyLabel := p.spec.denyLabel
-	if denyLabel == "" {
-		denyLabel = "Deny"
+	if p.spec.flexible && p.dropdown >= 0 {
+		for i, b := range p.menuItems() {
+			p.renderButton(c, 100+i, b, now)
+		}
 	}
-	p.renderButton(c, p.denyRect, denyLabel, false, now)
-	p.renderButton(c, p.apprRect, p.spec.approveLabel, true, now)
+	for i, b := range p.buttons {
+		p.renderButton(c, i, b, now)
+	}
 
 	// Fade + slight slide-in over ~150ms.
 	prog := math.Min(1, float64(now.Sub(p.start))/float64(150*time.Millisecond))
@@ -682,29 +815,41 @@ func (p *promptState) render() {
 	c.present(p.hwnd, p.winX, p.winY+slide, fade)
 }
 
-func (p *promptState) renderButton(c *canvas, r rect, label string, approve bool, now time.Time) {
-	x0, y0, x1, y1 := int(r.left), int(r.top), int(r.right), int(r.bottom)
-	idx := 0
-	if approve {
-		idx = 1
-	}
-	hover := p.hover == idx
-	pressed := p.pressed == idx
+func (p *promptState) renderButton(c *canvas, idx int, b promptButton, now time.Time) {
+	x0, y0, x1, y1 := int(b.r.left), int(b.r.top), int(b.r.right), int(b.r.bottom)
+	hover := p.hover == idx && b.enabled
+	pressed := p.pressed == idx && b.enabled
 	acc := p.spec.accent
-	if approve {
+	font := p.s(16)
+	radius := p.s(12)
+	if b.small {
+		font = p.s(13)
+		radius = p.s(9)
+	}
+	if !b.enabled {
+		// Disabled remembering option (never-remember category).
+		c.roundedRect(x0, y0, x1, y1, radius, 34, 34, 40, 255)
+		c.textEx(b.label, x0, y0, x1-x0, y1-y0, font, 600, "Segoe UI",
+			105, 105, 115, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix|dtEllipsis)
+		return
+	}
+	if b.approve {
 		bg := acc
+		if b.small {
+			bg = tint(acc, 0.55)
+		}
 		if hover {
-			bg = lighten(acc, 0.12)
+			bg = lighten(bg, 0.12)
 		}
 		if pressed {
-			bg = tint(acc, 0.85)
+			bg = tint(bg, 0.85)
 		}
 		guard := popup.GuardFraction(p.start, now)
 		if guard < 1 {
-			bg = tint(acc, 0.45)
+			bg = tint(bg, 0.45)
 		}
-		c.roundedRect(x0, y0, x1, y1, p.s(12), bg.r, bg.g, bg.b, 255)
-		if guard < 1 {
+		c.roundedRect(x0, y0, x1, y1, radius, bg.r, bg.g, bg.b, 255)
+		if guard < 1 && !b.small {
 			// Progress fill showing when Approve arms.
 			fw := int(float64(x1-x0) * guard)
 			c.roundedRect(x0, y1-p.s(5), x0+fw, y1, p.s(2), 255, 255, 255, 200)
@@ -713,8 +858,8 @@ func (p *promptState) renderButton(c *canvas, r rect, label string, approve bool
 		if guard < 1 {
 			tc = rgb{200, 200, 205}
 		}
-		c.textEx(label, x0, y0, x1-x0, y1-y0, p.s(16), 600, "Segoe UI",
-			tc.r, tc.g, tc.b, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix)
+		c.textEx(b.label, x0, y0, x1-x0, y1-y0, font, 600, "Segoe UI",
+			tc.r, tc.g, tc.b, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix|dtEllipsis)
 	} else {
 		bg := rgb{42, 42, 48}
 		if hover {
@@ -723,16 +868,16 @@ func (p *promptState) renderButton(c *canvas, r rect, label string, approve bool
 		if pressed {
 			bg = rgb{36, 36, 42}
 		}
-		c.roundedRect(x0, y0, x1, y1, p.s(12), bg.r, bg.g, bg.b, 255)
+		c.roundedRect(x0, y0, x1, y1, radius, bg.r, bg.g, bg.b, 255)
 		for x := x0 + p.s(12); x < x1-p.s(12); x++ {
 			c.setPx(x, y0, 80, 80, 92, 255)
 			c.setPx(x, y1-1, 80, 80, 92, 255)
 		}
-		c.textEx(label, x0, y0, x1-x0, y1-y0, p.s(16), 600, "Segoe UI",
-			235, 235, 240, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix)
+		c.textEx(b.label, x0, y0, x1-x0, y1-y0, font, 600, "Segoe UI",
+			235, 235, 240, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix|dtEllipsis)
 	}
 	if p.focus == idx {
-		// Focus ring (starts on Deny).
+		// Focus ring (starts on Deny once).
 		fc := rgb{150, 180, 255}
 		for x := x0 - 3; x < x1+3; x++ {
 			c.setPx(x, y0-3, fc.r, fc.g, fc.b, 255)

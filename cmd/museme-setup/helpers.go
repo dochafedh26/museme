@@ -53,7 +53,7 @@ import (
 // Version is the release this setup installs. Kept as a const (the core
 // agent also uses a const), so the build scripts name artifacts with the
 // same string instead of using -ldflags -X.
-const Version = "1.0.0"
+const Version = "1.2.0"
 
 const (
 	AgentUserName   = "museme"

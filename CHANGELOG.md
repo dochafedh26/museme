@@ -4,6 +4,127 @@ All notable changes to MuseME are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.2.0 / Android v0.4.3 alpha] — 2026-12-22
+- Windows voice is **beta**: speaking alert + clear no-mic error proven in VM; real Windows mic capture/transcription not yet live-tested. Android realtime voice proven on K13.
+- Unsigned Windows build: SmartScreen warning expected.
+- Positioning (Hafedh): Muse is the brain, MuseME is only its
+  arms/eyes/ears; user always talks to Muse, not MuseME. README
+  tagline/intro + brain/arms/nerve diagram, skill, VOICE docs,
+  Windows/Android UI copy (Push to talk to Muse, Muse is
+  listening/working/controlling, Sent to Muse, Muse requests).
+  CLI documented as internal nerve, not user-facing. Voice wake
+  limit stated honestly: sleeping long-poll listener wakes Muse;
+  no direct Muse push-wake endpoint exists for devices.
+
+### Android v0.4.2 (included)
+- Fix Android voice-wait parity: agent now serves GET
+  /v1/voice/wait?after=<seq>&timeout=<sec> long-poll (Windows
+  voicert shape: events/seq/timeout/speaking/voice_speaking/
+  heartbeat), global event cursor, speaking alert published on
+  push-to-talk start, partials ~1.6 s, final + inbox fallback,
+  cancelled on cancel/error/stale expiry, status voice_speaking.
+  Retained event transcripts scrubbed on cancel/reply. Client
+  fallback to inbox only on 404 (rc3), auth errors surface.
+
+### 1.2.0-rc5 (included)
+- Fix voice-wait cursor (live: every re-arm replayed seq 1..N and
+  exited on the old final, listener could not stay armed): client
+  `voice-wait [seconds] [-after <seq>|latest]` (positional cursor
+  and `-after=` also accepted). Default arms at latest seq — no
+  replay; `-after 0` replays the retained log; a persisted seq
+  resumes with no gap loss. Output `seq` is the cursor to persist.
+  Agent `timeout=0` is an immediate seq snapshot probe (Android
+  parity). Skill/docs: listener loop persists seq across ack/reply.
+
+### 1.2.0-rc4 (included)
+- Fix Windows voice mic capture (live VM MCI error 282, speaking stuck):
+  replace winmm MCI with waveIn — enumerate devices, probe formats
+  (WAVE_FORMAT_QUERY), capture device-native 16/22.05/32/44.1/48/8 kHz
+  mono/stereo, downmix+resample to 16 kHz mono for whisper. Clear
+  "no microphone device" error for VMs without passthrough. Capture/
+  transcription failure, empty capture and fast-path now always publish
+  cancel/final terminal event; agent speaking state expires after 30 s
+  so it can never stick. Partials snapshot the in-memory buffer.
+
+### 1.2.0-rc3 (included)
+- Fix voice-wait auth: sign canonical URL path only (query stripped), regression test; fallback to inbox only on 404, auth errors surface.
+
+### 1.2.0-rc2 (included)
+- Approval card: exactly two buttons Approve/Deny with dropdown menus.
+- Windows voice: in-app whisper sidecar+model download SHA-256 verified EN/FR/AR, no language pack.
+- Realtime voice: speaking alert, partial transcript stream, final, voice-wait long-poll instant wake, docs/VOICE-REALTIME.md.
+- Android v0.4.1 same dropdown + realtime session.
+
+### 1.2.0 (included)
+
+- **Flexible approval (Windows/core)**: split-button consent card —
+  Approve once (default) / this session / always this exact thing /
+  1 hour / next 5 uses; Deny once (Esc) / deny always / deny +
+  pause / ask me later. Exact-match rule engine in the agent
+  (category + path or SHA-256 of exact command/clipboard/launch
+  args, no wildcards), stored locally (`rules.json`, protected
+  dir), session rules die on tray/agent restart, always rules
+  expire in 30 days, creation/use/expiry/revoke hash-chained in
+  audit. Hard-coded never-remember: elevation, delete, git push,
+  screen-control start, pairing, credential access, outside
+  roots, install. Tray *Approval rules* menu lists/revokes one/all;
+  count + last-used in tray status. Client results carry
+  `decision`: approved_once / approved_by_rule / denied_once /
+  denied_always / snoozed. Windows clipboard set is now gated the
+  same way. Balloon/MessageBox fallback stay once-only; voice can
+  never create or use a rule.
+- **Voice — talk to Muse**: free-form push-to-talk. Local
+  transcription (whisper/SAPI) forwards the transcript to a
+  memory-only agent voice inbox (30-min expiry, deleted after
+  reply/cancel/delivery, audit length+hash); the paired Muse
+  polls (`voice-wait`/`voice-list`), acks, interprets naturally
+  (EN/FR/AR/dialect), acts through the normal consent gates, and
+  replies on-device (`voice-reply`). Only stop/pause/status
+  execute locally; nothing is rejected as "unknown command" and
+  voice never approves anything. Protocol in docs/VOICE.md
+  (Android parity shapes).
+- **Screen-control speed**: fast motion default (natural = demo
+  option), fast screenshots default 1280/q60 (`-full` 1920/q85),
+  region crop, unchanged-frame hash detection, batch actions in
+  one request with optional verify screenshot, ms-per-action +
+  screenshot timing in audit and client responses.
+
+## [1.1.0-rc2] — unreleased
+
+- **Activity capsule** (Windows tray + protocol/client): a dark
+  floating capsule follows the cursor during screen control with
+  a smooth lag — spinner, state + elapsed (`Thinking (12s)`),
+  short task label; flips near screen edges, avoids the top pill,
+  click-through, never takes focus, excluded from capture, amber
+  while paused by physical input, fades in/out. Replaces the
+  bottom action-label toast; the top pill keeps countdown + red
+  Stop. Muse sets it with `museme-client activity -state
+  thinking|working|looking|typing|clicking|waiting|paused -label
+  '...'` / `activity clear` (session kind `activity`, active
+  control session required to set, clear always allowed, label
+  ≤120 chars, no control characters). Screenshot/ui-tree, typing,
+  clicks and batch labels auto-derive transient activity that
+  reverts to the explicit state. Audit records state + label
+  length/SHA-256 only (input `-label`s too) — never label text,
+  typed text or key combos. Primary monitor, physical pixels.
+  See docs/CONTROL.md. (Android companion is versioned separately.)
+
+## [1.1.0-rc1] — unreleased
+
+- **Voice push-to-talk** (Windows tray + Android v0.3.0 alpha):
+  tray menu / Ctrl+Alt+M hotkey (configurable, conflict reported),
+  Android mic button; visible listening state, Esc/cancel, 10 s
+  timeout; NO wake word, NO always-listening. Local STT only —
+  Windows whisper.cpp sidecar if placed in the tray `voice\`
+  folder (EN/FR/AR, model not bundled, hash-verify your download)
+  else Windows SAPI dictation fallback (EN/FR, needs speech
+  language pack); Android on-device recognizer only, never cloud
+  fallback. Closed command set (status, pause/resume, stop/start
+  control, screenshot in-session, open allowlisted apps, dictated
+  type/clipboard) with confirmation card showing heard text;
+  voice can never approve, elevate, delete or run shell. Audit:
+  intent/result/transcript length+hash only. See docs/VOICE.md.
+
 ## [1.0.0] — 2026-12-21
 
 First public release. Windows install proven end-to-end on a clean

@@ -4,18 +4,18 @@
 
 <img src="docs/screenshots/museme-demo.gif" width="900" alt="MuseME demo: consent card, glowing screen-control frame, Android overlay, security model">
 
-**Let your Muse work on your machine — over your private tailnet, with your consent.**
+**Give your Muse arms, eyes and ears on your machine — over your private tailnet, with your consent.**
 
 *MuseME = Muse + ME: your Muse, personally connected to your machine.*
 
-MuseME is a small local bridge between [Muse](https://muse.ai) (running on its own Linux VM) and your Windows computer. Once paired, your Muse can read and write files in a shared workspace folder, run builds and tests, launch installers and apps in your desktop session, and — only if you explicitly enable it — see your screen and drive the mouse and keyboard, with a visible red frame the whole time.
+**You always talk to Muse, not to MuseME.** Muse is the brain; MuseME is only its arms, eyes and ears on your Windows PC and Android phone. MuseME has no intelligence and makes no decisions: once you pair it, your Muse can read and write files in a shared workspace folder, run builds and tests, launch installers and apps in your desktop session, hear you push-to-talk, and — only if you explicitly enable it — see your screen and drive the mouse and keyboard, with a visible red frame the whole time. The `museme-client` CLI is the internal nerve Muse uses; you are not expected to run it.
 
 Everything runs over your private [Tailscale](https://tailscale.com) network. Nothing is exposed to the public internet, every request is cryptographically signed, and anything sensitive stops and asks you first with a popup on your own screen.
 
 > [!IMPORTANT]
 > **MuseME is an independent, community project. It is not affiliated with, endorsed by, or supported by Meta.** "Muse" is Meta's product; MuseME is a third-party companion tool built by a Muse user, for Muse users. Use it at your own risk, and read [SECURITY.md](SECURITY.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) before installing.
 
-**Version:** 1.0.0 — Windows proven on a clean Windows 11 VM; Android companion is alpha (see Releases).
+**Version:** 1.2.0 — Windows proven on a clean Windows 11 VM; Android v0.4.3 companion is alpha. **Windows voice is beta** (real-mic capture not yet live-tested; Android realtime voice proven). Unsigned build: SmartScreen warning expected.
 
 ## Features
 
@@ -23,24 +23,27 @@ Everything runs over your private [Tailscale](https://tailscale.com) network. No
 - **Command execution** — run builds, tests, and scripts on the real Windows machine (Flutter, Gradle, Inno Setup, whatever you use) as a dedicated non-admin Windows user, `museme`. Commands classified as sensitive require your popup approval first.
 - **Session launch** — start an `.exe` or `.msi` in *your* logged-in desktop session (installers land in your profile, not a service account's). Every launch shows a consent popup; elevated launches additionally trigger a real Windows UAC prompt.
 - **Elevated exec** — run one command as administrator with captured output, gated by both the MuseME consent popup (which shows the reason Muse gave) and Windows UAC.
-- **Screen control (opt-in)** — off by default behind a tray master toggle. Each session needs your popup approval, shows a red frame + status pill + Stop button (excluded from screenshots), moves the cursor like a human, and pauses automatically the moment you touch the physical mouse or keyboard.
-- **Consent card** — a modern dark approval popup with an 800 ms guard against accidental clicks, `Esc` to deny, and a countdown that denies on timeout. Deny is always the safe default.
+- **Screen control (opt-in)** — off by default behind a tray master toggle. Each session needs your popup approval, shows a red frame + status pill + Stop button (excluded from screenshots), moves fast by default (natural human-like motion is a demo option: `-speed natural`), and pauses automatically the moment you touch the physical mouse or keyboard. A floating **activity capsule** follows the cursor (spinner, `Thinking (12s)`, task label) so you can see what Muse is doing between actions — see [docs/CONTROL.md](docs/CONTROL.md).
+- **Flexible consent (v1.2)** — split-button card: Approve once (default) / this session / always this exact thing / 1 hour / next 5 uses; Deny once (`Esc`) / deny always / deny + pause / ask me later. Remembered rules are exact-match only (path, or SHA-256 of the exact command/clipboard text), stored locally on the agent, expire after 30 days, and are listed/revocable in the tray *Approval rules* menu. Elevation, delete, git push, screen-control start, pairing, credential access, outside-roots and install can **never** be remembered — fresh click every time. 800 ms guard on every approve choice, Enter never approves, countdown denies on timeout. Results tell Muse `approved_once` / `approved_by_rule` / `denied_once` / `denied_always` / `snoozed` so it stops re-asking blocked things. Screenshots are fast by default (1280/q60, `-full` 1920/q85) with region crop + unchanged-frame detection; input batches run in one request with one verify screenshot.
 - **Pairing** — one short-lived code from the tray, confirmed by a popup showing the new key's fingerprint. Revoke a paired Muse from the tray menu at any time.
 - **Audit log** — hash-chained, tamper-evident record of what was requested and decided. Typed text, launch arguments, and elevated commands are redacted (hash/length only).
 - **Watchdog** — the tray notices if the agent dies and restarts it automatically, with backoff.
 - **Assisted Tailscale setup** — if Tailscale is missing or signed out, the Setup wizard can download the official installer, verify its Authenticode signature is Tailscale's, run it, open sign-in, and wait for your tailnet address before continuing. Your credentials are never touched.
 - **Opt-in update checks** — the tray checks `dochafedh26/museme` daily and notifies; installing always needs your consent card click, and the downloaded Setup is SHA-256-verified against the release `SHA256SUMS` before it runs. Never silent, never a downgrade.
 - **Address refresh** — if your PC's tailnet IP changes, the tray notices, updates itself, and pairing codes always carry the current address.
+- **Voice — talk to Muse (v1.2)** — tray menu or Ctrl+Alt+M, local speech recognition only (whisper.cpp sidecar or Windows SAPI; Android on-device recognizer). Talk like a human (EN/FR/AR/dialect): the transcript goes to Muse via a memory-only voice inbox, Muse interprets it naturally and replies on the device. Only stop/pause/status execute locally; everything else is forwarded, never "unknown command". Voice is input only: it can never approve a consent prompt, create/use an approval rule, or elevate. No wake word, no always-listening, no cloud fallback. See [docs/VOICE.md](docs/VOICE.md).
 - **Pause & read-only switches** — freeze everything, or allow reads but no writes/exec, from the tray menu.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    subgraph VM["Muse VM (Linux)"]
-        Muse["Muse"] --> Client["museme-client<br/>Ed25519 key"]
+    User["You<br/>talk to Muse"] --> Muse
+    subgraph VM["Muse VM (Linux) — the brain"]
+        Muse["Muse<br/>understands, decides, replies"] --> Client["museme-client<br/>internal nerve, Ed25519 key"]
+        Listener["voice listener<br/>sleeping long-poll, wakes Muse"] --> Muse
     end
-    subgraph PC["Your Windows PC"]
+    subgraph PC["Your Windows PC / Android — arms, eyes, ears"]
         Agent["museme-agent.exe<br/>runs as non-admin user 'museme'<br/>TLS, tailnet-only :8765"]
         Tray["museme-tray.exe<br/>your desktop session"]
         Roots[("Shared folder(s)<br/>e.g. %USERPROFILE%\MuseMEWorkspace")]
@@ -57,7 +60,8 @@ In short:
 
 1. The **agent** runs on Windows as a dedicated non-admin user and listens only on your Tailscale interface.
 2. The **tray app** runs in your session. It owns consent popups, screen control, pairing, and the watchdog.
-3. The **client** runs on the Muse VM. It pins the agent's TLS certificate fingerprint and signs every request with the private key created at pairing time. Unsigned, replayed, or stale requests are rejected.
+3. The **client** runs on the Muse VM as Muse's internal nerve — not a user CLI. It pins the agent's TLS certificate fingerprint and signs every request with the private key created at pairing time. Unsigned, replayed, or stale requests are rejected.
+4. **Voice wake, honestly:** you push-to-talk to Muse; MuseME (ears) sends a speaking alert + transcript. Muse has no direct push-wake endpoint a phone/PC can call, so a tiny sleeping listener on the Muse side holds one long-poll connection and wakes Muse on the alert — no busy polling, and Muse is not awake watching. If Muse ever exposes a wake/webhook endpoint, the listener can disappear.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the protocol and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for what this does and does not protect against.
 
@@ -70,7 +74,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the protocol and [docs/THRE
 
 ## Install
 
-1. Download `MuseME-Setup-1.0.0.exe` from the [latest release](../../releases) and verify it against `SHA256SUMS` from the same release.
+1. Download `MuseME-Setup-1.2.0.exe` from the [latest release](../../releases) and verify it against `SHA256SUMS` from the same release.
 2. Run it and approve the UAC prompt. The wizard will:
    - check Tailscale; if it's missing or signed out, offer **"Install Tailscale for me"** (official installer, signature-verified, then sign-in opens and the wizard waits for your tailnet address) or let you install it manually and click recheck;
    - ask which folder to share with Muse (default: `%USERPROFILE%\MuseMEWorkspace`);
@@ -138,9 +142,11 @@ The `museme.sh` (Linux/macOS) and `museme.ps1` (PowerShell) wrappers in this rep
 
 # Screen control (master toggle must be ON in the tray; popup per session)
 ./museme.sh control-start 15
-./museme.sh screenshot -fast /tmp/screen.jpg
+./museme.sh activity -state thinking -label 'Navigate to settings'
+./museme.sh screenshot /tmp/screen.jpg   # fast default 1280/q60; -full, -region x,y,w,h, -if-changed <hash>
 ./museme.sh input -label 'Clicking Install' click 960 540
-./museme.sh input-seq '[{"type":"click","x":960,"y":540},{"type":"wait","ms":500}]'
+./museme.sh activity clear
+./museme.sh input-seq -verify /tmp/after.jpg '[{"type":"click","x":960,"y":540},{"type":"type","text":"hello"},{"type":"key","combo":"enter"}]'
 ./museme.sh control-stop
 ```
 
@@ -156,7 +162,7 @@ Built for developers who will check: every layer below is verifiable in the sour
 - **Pinned TLS**: the client refuses any certificate whose SHA-256 fingerprint doesn't match the one from pairing.
 - **Signed requests**: every request carries an Ed25519 signature over method, path, timestamp, nonce, and body hash. Stale (>120 s) or replayed nonces are rejected.
 - **Least privilege**: file/exec work runs as the non-admin `museme` user, scoped to the roots you chose. Elevation is per-action, popup + UAC, never ambient.
-- **Consent where it matters**: sensitive commands, every launch, every elevated action, and every control session need your click. Screen control is off until you flip the tray toggle.
+- **Consent where it matters**: sensitive commands, launches, clipboard sets, every elevated action, and every control session need your click — unless you remembered that exact thing (revocable, expiring, exact-match only; never-remember categories always ask). Screen control is off until you flip the tray toggle.
 - **Audit**: hash-chained log with secrets redacted; verify it from the tray/agent CLI.
 
 Honest limits, so the claim above stays true:

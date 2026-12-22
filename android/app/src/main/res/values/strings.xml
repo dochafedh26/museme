@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="accessibility_description">Lets your paired Muse tap, swipe and type on this phone during a screen-control session you approve on this device, with a red frame and Stop button on screen the whole time. It can read the text and layout of the current window during such a session so Muse can find buttons; password fields are never read. Turn this off any time to cut screen control completely.</string>
+    <string name="accessibility_description">Lets your paired Muse tap, swipe and type on this phone during a screen-control session you approve on this device, with a red frame, Stop button, virtual cursor and activity capsule on screen the whole time. It can read the text and layout of the current window during such a session so Muse can find buttons; password fields are never read. Turning this off suspends any session (no input or screenshots) until you turn it back on, unlock, and approve screen capture again; Stop ends a session completely.</string>
 </resources>

@@ -15,8 +15,17 @@
 // dir), and opt-in screen control (screenshot + SendInput) behind a
 // master toggle (default OFF), per-session popup, expiry, warning
 // icon, professional overlay (frame, pill + Stop, cursor halo,
-// ripples, label toast; excluded from capture), human-like eased
-// cursor motion, and physical-input pause via low-level hooks.
+// ripples, cursor activity capsule; excluded from capture),
+// fast cursor motion by default (natural eased motion is the demo
+// option), and physical-input pause via low-level hooks.
+//
+// Flexible approval (v1.2): agent-gated requests arrive as pending
+// approvals and get the split-button consent card (approve once /
+// session / always / 1h / 5 uses; deny once / always / +pause /
+// later; remembering disabled for never-remember categories). The
+// tray Approval rules submenu lists/revokes remembered exact-match
+// rules. Balloons are notifications only — once-only, no rule
+// creation from the shade. Voice cards stay once-only.
 //
 // Agent watchdog: if the agent is unreachable >=60s the tray
 // restarts its scheduled task (bounded backoff, menu toggle, log);
@@ -47,7 +56,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"image"
 	"image/jpeg"
 	"io"
 	"math"
@@ -64,10 +72,12 @@ import (
 	"time"
 	"unsafe"
 
+	"museme/internal/activity"
 	"museme/internal/elevated"
 	"museme/internal/motion"
 	"museme/internal/pairing"
 	"museme/internal/proto"
+	"museme/internal/screen"
 	"museme/internal/version"
 	"museme/internal/watchdog"
 )
@@ -95,6 +105,14 @@ type trayConfig struct {
 	// UpdateLastNotifiedVersion suppresses repeat balloons for a
 	// release the user has already been told about.
 	UpdateLastNotifiedVersion string `json:"update_last_notified_version,omitempty"`
+	// VoiceHotkey: push-to-talk combo, e.g. "ctrl+alt+m" (default).
+	VoiceHotkey string `json:"voice_hotkey,omitempty"`
+	// VoiceLanguage: whisper language code ("en"/"fr"/"ar"/"auto")
+	// or SAPI culture ("en-US"/"fr-FR"). Empty = auto/default.
+	VoiceLanguage string `json:"voice_language,omitempty"`
+	// VoiceStoreTranscript: explicit opt-in to store raw voice
+	// transcripts in voice.log. Default false = length+hash only.
+	VoiceStoreTranscript bool `json:"voice_store_transcript,omitempty"`
 }
 
 var (
@@ -240,7 +258,7 @@ func apiCallRaw(method, path string, payload any) ([]byte, int, error) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(proto.HeaderTimestamp, strconv.FormatInt(ts, 10))
 	req.Header.Set(proto.HeaderNonce, nonce)
-	req.Header.Set(proto.HeaderSignature, proto.Sign(trayKey, method, path, ts, nonce, body))
+	req.Header.Set(proto.HeaderSignature, proto.Sign(trayKey, method, req.URL.Path, ts, nonce, body))
 	resp, err := httpc.Do(req)
 	if err != nil {
 		return nil, 0, err
@@ -300,6 +318,16 @@ type state struct {
 	controlWasOn    bool
 	localPauseUntil time.Time
 	wd              watchdog.Watchdog
+	// Approval rules cache for the tray menu/status.
+	rules         []trayRule
+	rulesCount    int
+	rulesLastUsed string
+	// Voice inbox indicator: waiting for Muse / Muse working.
+	voicePending   int
+	voiceWorking   int
+	lastVoiceReply string
+	sessionClear   bool // clear-session sent for this tray process
+	screenSynced   bool // master toggle synced to agent
 }
 
 var st = &state{seen: map[string]bool{}, sessionSeen: map[string]bool{}}
@@ -323,11 +351,12 @@ func setControl(until time.Time) {
 // clearControl ends the local session; returns true if one was active.
 func clearControl() bool {
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	was := st.controlWasOn && !st.controlUntil.IsZero()
 	st.controlUntil = time.Time{}
 	st.controlWasOn = false
 	st.localPauseUntil = time.Time{}
+	st.mu.Unlock()
+	overlayActivityStop()
 	return was
 }
 
@@ -350,6 +379,7 @@ func expireControlIfNeeded() {
 	}
 	st.mu.Unlock()
 	if expired {
+		overlayActivityStop()
 		overlayNotify()
 		updateTrayIcon()
 		balloon("MuseME", "Screen control session ended (expired).")
@@ -384,6 +414,10 @@ func pollLoop() {
 			st.auditPath, _ = status["audit_path"].(string)
 			st.paired, _ = status["paired"].(bool)
 			st.clientKeyFP, _ = status["client_key_fingerprint"].(string)
+			if n, ok := status["rules_count"].(float64); ok {
+				st.rulesCount = int(n)
+			}
+			st.rulesLastUsed, _ = status["rules_last_used_at"].(string)
 			st.roots = nil
 			if roots, ok := status["roots"].([]any); ok {
 				for _, r := range roots {
@@ -397,35 +431,61 @@ func pollLoop() {
 		if !light {
 			watchdogObserve(err == nil)
 		}
+		if err == nil && !light {
+			// Once per tray process: session rules die on tray
+			// restart, and the agent learns the screen-control
+			// master toggle so it can refuse before carding.
+			st.mu.Lock()
+			needClear, needSync := !st.sessionClear, !st.screenSynced
+			st.mu.Unlock()
+			if needClear {
+				if _, err := apiCall("POST", "/v1/rules/clear-session", map[string]any{}); err == nil {
+					st.mu.Lock()
+					st.sessionClear = true
+					st.mu.Unlock()
+					go refreshRules()
+				}
+			}
+			if needSync {
+				if _, err := apiCall("POST", "/v1/control",
+					map[string]any{"screen_control_allowed": allowScreenControl()}); err == nil {
+					st.mu.Lock()
+					st.screenSynced = true
+					st.mu.Unlock()
+				}
+			}
+			if tick%10 == 1 {
+				go refreshRules()
+			}
+			if tick%4 == 2 {
+				go pollVoiceReplies()
+			}
+		}
 		updateTooltip()
 
 		if err == nil {
 			if !light {
-				if resp, err := apiCall("GET", "/v1/approvals", nil); err == nil {
-					if pending, ok := resp["pending"].([]any); ok {
-						current := map[string]bool{}
-						for _, item := range pending {
-							pa, _ := item.(map[string]any)
-							id, _ := pa["id"].(string)
-							if id == "" {
-								continue
-							}
-							current[id] = true
-							st.mu.Lock()
-							already := st.seen[id]
-							st.seen[id] = true
-							st.mu.Unlock()
-							if !already {
-								kind, _ := pa["kind"].(string)
-								category, _ := pa["category"].(string)
-								detail, _ := pa["detail"].(string)
-								go promptApproval(id, kind, category, detail)
-							}
+				var resp struct {
+					Pending []*trayApproval `json:"pending"`
+				}
+				if err := apiCallJSON("GET", "/v1/approvals", nil, &resp); err == nil {
+					current := map[string]bool{}
+					for _, pa := range resp.Pending {
+						if pa == nil || pa.ID == "" {
+							continue
 						}
+						current[pa.ID] = true
 						st.mu.Lock()
-						st.seen = current
+						already := st.seen[pa.ID]
+						st.seen[pa.ID] = true
 						st.mu.Unlock()
+						if !already {
+							go promptApproval(pa)
+						}
 					}
+					st.mu.Lock()
+					st.seen = current
+					st.mu.Unlock()
 				}
 			}
 			// Session requests (launch / control / screenshot / input).
@@ -535,44 +595,215 @@ func restartAgentTask() {
 	watchdogLog("restart command issued")
 }
 
-func promptApproval(id, kind, category, detail string) {
-	var spec promptSpec
-	if kind == "pair" {
-		// Pairing confirmation: blue card, key fingerprint in the
-		// code block. Only approve a pairing the user just started
-		// from this tray; anything else is someone else's Muse.
-		balloon("MuseME pairing", "A Muse wants to pair with this PC")
-		spec = promptSpec{
-			title:    "Pair a Muse",
-			subtitle: "A Muse wants to pair with this PC",
-			body: "Only approve if you just clicked Pair a Muse in this " +
-				"tray and pasted the code into your Muse. Approving gives " +
-				"that Muse access to your approved workspace folder(s).",
-			code:          detail,
-			approveLabel:  "Pair",
-			glyph:         "🔗",
-			accent:        colBlue,
-			timeout:       120 * time.Second,
-			fallbackText:  fmt.Sprintf("A Muse wants to pair with this PC.\n\n%s\n\nOnly approve if you just started pairing from the tray.\n\nPair?", detail),
-			fallbackTitle: "MuseME pairing",
-		}
-	} else {
-		balloon("MuseME approval needed", category)
-		spec = promptSpec{
-			title:         "Sensitive command",
-			subtitle:      category,
-			body:          "Your Muse wants to run a sensitive command:",
-			code:          detail,
-			approveLabel:  "Approve",
-			glyph:         "⚠",
-			accent:        colAmber,
-			timeout:       120 * time.Second,
-			fallbackText:  fmt.Sprintf("Your Muse wants to run a sensitive command (%s):\n\n%s\n\nApprove?", category, detail),
-			fallbackTitle: "MuseME approval",
-		}
+// trayApproval mirrors the agent's pendingApproval.
+type trayApproval struct {
+	ID           string    `json:"id"`
+	Kind         string    `json:"kind"`
+	Category     string    `json:"category"`
+	Display      string    `json:"display"`
+	Detail       string    `json:"detail"`
+	Target       string    `json:"target"`
+	Rememberable bool      `json:"rememberable"`
+	Expires      time.Time `json:"expires"`
+}
+
+// trayRule mirrors rules.Rule for the Approval rules menu.
+type trayRule struct {
+	ID         string     `json:"id"`
+	Category   string     `json:"category"`
+	Target     string     `json:"target"`
+	Effect     string     `json:"effect"`
+	Scope      string     `json:"scope"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	MaxUses    int        `json:"max_uses,omitempty"`
+	Uses       int        `json:"uses"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+}
+
+func refreshRules() {
+	var resp struct {
+		Rules    []trayRule `json:"rules"`
+		Count    int        `json:"rules_count"`
+		LastUsed string     `json:"rules_last_used_at"`
 	}
-	approve := showPrompt(spec)
-	_, _ = apiCall("POST", "/v1/approvals/decide", map[string]any{"id": id, "approve": approve})
+	if err := apiCallJSON("GET", "/v1/rules", nil, &resp); err != nil {
+		return // old agent or down: keep last known cache
+	}
+	st.mu.Lock()
+	st.rules = resp.Rules
+	st.rulesCount = resp.Count
+	st.rulesLastUsed = resp.LastUsed
+	st.mu.Unlock()
+	updateTooltip()
+}
+
+func revokeRule(id, label string) {
+	if _, err := apiCall("POST", "/v1/rules/revoke", map[string]any{"id": id}); err != nil {
+		balloon("MuseME approval rules", "Revoke failed: "+err.Error())
+		return
+	}
+	balloon("MuseME approval rules", "Rule revoked: "+label)
+	refreshRules()
+}
+
+func revokeAllRules() {
+	st.mu.Lock()
+	n := st.rulesCount
+	st.mu.Unlock()
+	if n == 0 {
+		balloon("MuseME approval rules", "No approval rules to revoke.")
+		return
+	}
+	// Once-only confirmation: revoking is the safe direction, but
+	// it changes future prompting, so it still gets a card.
+	if !showPrompt(promptSpec{
+		title:    "Revoke all approval rules?",
+		subtitle: fmt.Sprintf("%d remembered exact-match rules", n),
+		body: "MuseME will ask again for everything, every time. " +
+			"Nothing already done is undone.",
+		approveLabel:  "Revoke all",
+		denyLabel:     "Keep rules",
+		glyph:         "↩",
+		accent:        colAmber,
+		timeout:       60 * time.Second,
+		fallbackText:  fmt.Sprintf("Revoke all %d MuseME approval rules? MuseME will ask again for everything.", n),
+		fallbackTitle: "MuseME approval rules",
+	}) {
+		return
+	}
+	resp, err := apiCall("POST", "/v1/rules/revoke", map[string]any{"all": true})
+	if err != nil {
+		balloon("MuseME approval rules", "Revoke all failed: "+err.Error())
+		return
+	}
+	balloon("MuseME approval rules",
+		fmt.Sprintf("Revoked %v rules. MuseME will ask every time again.", resp["revoked"]))
+	refreshRules()
+}
+
+// promptApproval shows the flexible consent card for one agent-gated
+// request and posts the human's choice back. The balloon is a
+// notification only (once-only, no actions, cannot create rules).
+func promptApproval(pa *trayApproval) {
+	timeout := time.Until(pa.Expires)
+	if timeout < 10*time.Second {
+		timeout = 10 * time.Second
+	}
+	if timeout > 180*time.Second {
+		timeout = 180 * time.Second
+	}
+	display := pa.Display
+	if display == "" {
+		display = pa.Category
+	}
+	spec := promptSpec{
+		subtitle:     display,
+		code:         pa.Detail,
+		approveLabel: "Approve once",
+		denyLabel:    "Deny once",
+		glyph:        "⚠",
+		accent:       colAmber,
+		timeout:      timeout,
+		flexible:     true,
+		rememberable: pa.Rememberable,
+	}
+	if pa.Target != "" {
+		spec.meta = []promptMeta{{"Exact target", pa.Target}}
+	}
+	if !pa.Rememberable {
+		spec.warning = "Always asks — this can never be remembered."
+	}
+	switch pa.Kind {
+	case "pair":
+		balloon("MuseME pairing", "A Muse wants to pair with this PC")
+		spec.title = "Pair a Muse"
+		spec.subtitle = "A Muse wants to pair with this PC"
+		spec.body = "Only approve if you just clicked Pair a Muse in this " +
+			"tray and pasted the code into your Muse. Approving gives " +
+			"that Muse access to your approved workspace folder(s)."
+		spec.approveLabel = "Pair once"
+		spec.glyph = "🔗"
+		spec.accent = colBlue
+		spec.meta = nil
+		spec.fallbackText = fmt.Sprintf("A Muse wants to pair with this PC.\n\n%s\n\nOnly approve if you just started pairing from the tray.\n\nPair?", pa.Detail)
+		spec.fallbackTitle = "MuseME pairing"
+	case "launch":
+		balloon("MuseME launch approval", pa.Target)
+		spec.title = display
+		spec.body = "Your Muse wants to launch this in your session:"
+		spec.approveLabel = "Launch once"
+		spec.glyph = "▶"
+		spec.accent = colBlue
+		if pa.Category == "elevation" {
+			spec.glyph = "🛡"
+			spec.accent = colRed
+			spec.warning = "After approval, Windows UAC will ask you to confirm."
+		}
+		if pa.Category == "install" {
+			spec.glyph = "⬇"
+			spec.accent = colRed
+		}
+		spec.fallbackText = "Your Muse wants to launch:\n\n" + pa.Detail + "\n\nApprove once?"
+		spec.fallbackTitle = "MuseME launch"
+	case "control_start":
+		balloon("MuseME screen control", "Approval needed: "+pa.Target)
+		spec.title = "Screen control"
+		spec.subtitle = pa.Detail
+		spec.body = "Your Muse will see screenshots of your primary screen and can " +
+			"move the cursor, click and type. A red frame and banner " +
+			"will show while control is active. Your own mouse/keyboard " +
+			"pauses control for 10 seconds. Stop anytime with the " +
+			"banner Stop button or tray menu."
+		spec.code = ""
+		spec.meta = []promptMeta{{"Duration", strings.TrimPrefix(pa.Target, "screen control ")}}
+		spec.approveLabel = "Allow once"
+		spec.glyph = "🖥"
+		spec.accent = colRed
+		spec.fallbackText = pa.Detail + "\n\nApprove once?"
+		spec.fallbackTitle = "MuseME screen control"
+	case "exec_elevated":
+		balloon("MuseME elevated exec", "Approval needed: elevated command")
+		spec.title = "Elevated execution"
+		spec.body = "Your Muse requests ELEVATED execution:"
+		spec.code = elevated.TruncateDisplay(pa.Detail, 1000)
+		spec.approveLabel = "Run once"
+		spec.glyph = "🛡"
+		spec.accent = colRed
+		spec.warning = "This will run as administrator after UAC."
+		spec.fallbackText = "Your Muse requests ELEVATED execution:\n\n" +
+			elevated.TruncateDisplay(pa.Detail, 1000) + "\n\nApprove once?"
+		spec.fallbackTitle = "MuseME ELEVATED exec"
+	case "clipboard_write":
+		balloon("MuseME clipboard", "Approval needed: set clipboard")
+		spec.title = "Set clipboard"
+		spec.body = "Your Muse wants to set your clipboard to:"
+		spec.code = elevated.TruncateDisplay(pa.Detail, 1000)
+		spec.approveLabel = "Set once"
+		spec.glyph = "📋"
+		spec.accent = colBlue
+		spec.fallbackText = "Your Muse wants to set your clipboard to:\n\n" +
+			elevated.TruncateDisplay(pa.Detail, 1000) + "\n\nApprove once?"
+		spec.fallbackTitle = "MuseME clipboard"
+	default: // exec
+		balloon("MuseME approval needed", display)
+		spec.title = "Sensitive command"
+		spec.body = "Your Muse wants to run a sensitive command:"
+		spec.fallbackText = fmt.Sprintf("Your Muse wants to run a sensitive command (%s):\n\n%s\n\nApprove once?", display, pa.Detail)
+		spec.fallbackTitle = "MuseME approval"
+	}
+	choice := showPromptChoice(spec)
+	if _, err := apiCall("POST", "/v1/approvals/decide",
+		map[string]any{"id": pa.ID, "choice": choice}); err != nil {
+		balloon("MuseME", "Could not send approval decision: "+err.Error())
+		return
+	}
+	switch choice {
+	case "deny_pause":
+		balloon("MuseME", "Denied and agent paused. Resume from the tray menu.")
+	case "ask_later":
+		balloon("MuseME", "Snoozed: Muse was told to ask again later.")
+	}
+	go refreshRules()
 }
 
 // --- Session requests (launch, screen control, elevated exec) ---------------------
@@ -590,7 +821,7 @@ type trayInputAction struct {
 	Combo  string `json:"combo,omitempty"`
 	Ms     int    `json:"ms,omitempty"`
 	Label  string `json:"label,omitempty"`
-	Speed  string `json:"speed,omitempty"` // natural (default) | fast
+	Speed  string `json:"speed,omitempty"` // fast (default) | natural (demo)
 }
 
 type traySessionRequest struct {
@@ -604,6 +835,17 @@ type traySessionRequest struct {
 	Actions  []*trayInputAction `json:"actions,omitempty"`
 	Quality  int                `json:"quality,omitempty"`
 	MaxWidth int                `json:"max_width,omitempty"`
+	// Fast screenshot options + clipboard + consent gate result.
+	Region           *screen.Region `json:"region,omitempty"`
+	IfChangedHash    string         `json:"if_changed_hash,omitempty"`
+	VerifyScreenshot bool           `json:"verify_screenshot,omitempty"`
+	Text             string         `json:"text,omitempty"`
+	Preapproved      bool           `json:"preapproved,omitempty"`
+	Decision         string         `json:"decision,omitempty"`
+	// activity capsule update
+	ActivityState string `json:"activity_state,omitempty"`
+	ActivityLabel string `json:"activity_label,omitempty"`
+	ActivityClear bool   `json:"activity_clear,omitempty"`
 	// exec_elevated
 	Command    string `json:"command,omitempty"`
 	Cwd        string `json:"cwd,omitempty"`
@@ -612,35 +854,44 @@ type traySessionRequest struct {
 }
 
 type traySessionResult struct {
-	ID               string  `json:"id"`
-	OK               bool    `json:"ok"`
-	Error            string  `json:"error,omitempty"`
-	PID              int     `json:"pid,omitempty"`
-	ImageBase64      string  `json:"image_base64,omitempty"`
-	Width            int     `json:"width,omitempty"`
-	Height           int     `json:"height,omitempty"`
-	ScreenWidth      int     `json:"screen_width,omitempty"`
-	ScreenHeight     int     `json:"screen_height,omitempty"`
-	Scale            float64 `json:"scale,omitempty"`
-	ControlExpiresAt int64   `json:"control_expires_at,omitempty"`
-	ExitCode         int     `json:"exit_code"`
-	Stdout           string  `json:"stdout,omitempty"`
-	Stderr           string  `json:"stderr,omitempty"`
-	TimedOut         bool    `json:"timed_out,omitempty"`
-	DurationMs       int64   `json:"duration_ms,omitempty"`
+	ID               string         `json:"id"`
+	OK               bool           `json:"ok"`
+	Error            string         `json:"error,omitempty"`
+	PID              int            `json:"pid,omitempty"`
+	ImageBase64      string         `json:"image_base64,omitempty"`
+	Width            int            `json:"width,omitempty"`
+	Height           int            `json:"height,omitempty"`
+	ScreenWidth      int            `json:"screen_width,omitempty"`
+	ScreenHeight     int            `json:"screen_height,omitempty"`
+	Scale            float64        `json:"scale,omitempty"`
+	ControlExpiresAt int64          `json:"control_expires_at,omitempty"`
+	ActionMs         []int64        `json:"action_ms,omitempty"`
+	FrameHash        string         `json:"frame_hash,omitempty"`
+	Unchanged        bool           `json:"unchanged,omitempty"`
+	Region           *screen.Region `json:"region,omitempty"`
+	Decision         string         `json:"decision,omitempty"`
+	ExitCode         int            `json:"exit_code"`
+	Stdout           string         `json:"stdout,omitempty"`
+	Stderr           string         `json:"stderr,omitempty"`
+	TimedOut         bool           `json:"timed_out,omitempty"`
+	DurationMs       int64          `json:"duration_ms,omitempty"`
 }
 
 // sessionMu serializes session execution (popups, screenshot, input).
-// control_stop bypasses it so the human can always stop immediately.
+// control_stop bypasses it so the human can always stop immediately;
+// activity bypasses it too so the capsule updates even while a
+// batch is executing (it only touches overlay state).
 var sessionMu sync.Mutex
 
 func handleSessionRequest(req *traySessionRequest) {
-	if req.Kind != "control_stop" {
+	if req.Kind != "control_stop" && req.Kind != "activity" {
 		sessionMu.Lock()
 		defer sessionMu.Unlock()
 	}
 	res := traySessionResult{ID: req.ID}
 	switch req.Kind {
+	case "clipboard_write":
+		res = doClipboard(req)
 	case "exec_elevated":
 		res = doExecElevated(req)
 	case "launch":
@@ -653,6 +904,8 @@ func handleSessionRequest(req *traySessionRequest) {
 		updateTrayIcon()
 		balloon("MuseME", "Screen control stopped.")
 		res.OK = true
+	case "activity":
+		res = doActivity(req)
 	case "screenshot":
 		if active, _ := controlActive(); !active {
 			res.Error = "no active control session (tray)"
@@ -702,8 +955,35 @@ func joinArgs(args []string) string {
 	return strings.Join(quoted, " ")
 }
 
+// doClipboard executes an agent-gated clipboard set. The consent
+// card/rule already ran agent-side; tray-local voice clipboard is a
+// separate once-only confirmed path and never lands here.
+func doClipboard(req *traySessionRequest) traySessionResult {
+	res := traySessionResult{ID: req.ID, Decision: req.Decision}
+	start := time.Now()
+	if !copyToClipboard(req.Text) {
+		res.Error = "clipboard busy"
+		return res
+	}
+	res.OK = true
+	res.DurationMs = time.Since(start).Milliseconds()
+	return res
+}
+
 func doLaunch(req *traySessionRequest) traySessionResult {
-	res := traySessionResult{ID: req.ID}
+	res := traySessionResult{ID: req.ID, Decision: req.Decision}
+	if req.Preapproved {
+		// Consent gate (card or exact-match rule) already ran
+		// agent-side; execute without a second card.
+		pid, err := shellExecuteLaunch(req.Path, req.Args, req.Elevated)
+		if err != nil {
+			res.Error = err.Error()
+			return res
+		}
+		res.OK = true
+		res.PID = pid
+		return res
+	}
 	balloon("MuseME launch approval", req.Path)
 	text := fmt.Sprintf("Your Muse wants to launch this in your session:\n\n%s", req.Path)
 	if len(req.Args) > 0 {
@@ -721,7 +1001,8 @@ func doLaunch(req *traySessionRequest) traySessionResult {
 		title:         "Launch in your session",
 		subtitle:      "Your Muse wants to launch this program",
 		code:          code,
-		approveLabel:  "Launch",
+		approveLabel:  "Launch once",
+		denyLabel:     "Deny once",
 		glyph:         "▶",
 		accent:        colBlue,
 		timeout:       180 * time.Second,
@@ -733,7 +1014,7 @@ func doLaunch(req *traySessionRequest) traySessionResult {
 		spec.subtitle = "Administrator rights requested"
 		spec.glyph = "🛡"
 		spec.accent = colRed
-		spec.approveLabel = "Run elevated"
+		spec.approveLabel = "Run once"
 		spec.warning = "After approval, Windows UAC will ask you to confirm."
 		spec.meta = []promptMeta{{"Elevated", "Yes — UAC will follow"}}
 	}
@@ -765,6 +1046,21 @@ func doControlStart(req *traySessionRequest) traySessionResult {
 	if minutes > 60 {
 		minutes = 60
 	}
+	if req.Preapproved {
+		// Card already ran agent-side (screen start is
+		// never-remember, so it was a fresh click); the master
+		// toggle above was still re-checked here.
+		until := time.Now().Add(time.Duration(minutes) * time.Minute)
+		setControl(until)
+		overlayActivityReset()
+		overlayNotify()
+		updateTrayIcon()
+		balloon("MuseME", fmt.Sprintf("SCREEN CONTROL ACTIVE for %d minutes.", minutes))
+		res.OK = true
+		res.Decision = req.Decision
+		res.ControlExpiresAt = until.Unix()
+		return res
+	}
 	balloon("MuseME screen control", fmt.Sprintf("Approval needed for %d minutes", minutes))
 	text := fmt.Sprintf("Allow your Muse screen control for %d minutes?\n\n"+
 		"Your Muse will see screenshots of your primary screen and can move the "+
@@ -780,7 +1076,8 @@ func doControlStart(req *traySessionRequest) traySessionResult {
 			"pauses control for 10 seconds. Stop anytime with the " +
 			"banner Stop button or tray menu.",
 		meta:          []promptMeta{{"Duration", fmt.Sprintf("%d minutes", minutes)}},
-		approveLabel:  "Allow control",
+		approveLabel:  "Allow once",
+		denyLabel:     "Deny once",
 		glyph:         "🖥",
 		accent:        colRed,
 		timeout:       120 * time.Second,
@@ -792,6 +1089,7 @@ func doControlStart(req *traySessionRequest) traySessionResult {
 	}
 	until := time.Now().Add(time.Duration(minutes) * time.Minute)
 	setControl(until)
+	overlayActivityReset()
 	overlayNotify()
 	updateTrayIcon()
 	balloon("MuseME", fmt.Sprintf("SCREEN CONTROL ACTIVE for %d minutes.", minutes))
@@ -800,6 +1098,34 @@ func doControlStart(req *traySessionRequest) traySessionResult {
 	return res
 }
 
+// doActivity applies a capsule update. Clear always succeeds;
+// setting activity requires the tray's own active control session
+// (re-checked here, not just agent-side).
+func doActivity(req *traySessionRequest) traySessionResult {
+	res := traySessionResult{ID: req.ID}
+	if req.ActivityClear {
+		overlayActivityClear()
+		res.OK = true
+		return res
+	}
+	state, label, err := activity.Validate(req.ActivityState, req.ActivityLabel)
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	if active, _ := controlActive(); !active {
+		res.Error = "no active control session (tray)"
+		return res
+	}
+	overlayActivitySet(state, label)
+	res.OK = true
+	return res
+}
+
+// doInputRequest executes one action or a whole batch in this one
+// request: no screenshot between actions. With VerifyScreenshot it
+// captures one fast screenshot at the end (same request) so Muse
+// verifies once. Per-action and total ms are reported for audit.
 func doInputRequest(req *traySessionRequest) traySessionResult {
 	res := traySessionResult{ID: req.ID}
 	actions := req.Actions
@@ -810,9 +1136,11 @@ func doInputRequest(req *traySessionRequest) traySessionResult {
 		res.Error = "missing action"
 		return res
 	}
+	start := time.Now()
 	for i, a := range actions {
 		if active, _ := controlActive(); !active {
 			res.Error = "no active control session (tray)"
+			res.DurationMs = time.Since(start).Milliseconds()
 			return res
 		}
 		st.mu.Lock()
@@ -820,28 +1148,57 @@ func doInputRequest(req *traySessionRequest) traySessionResult {
 		st.mu.Unlock()
 		if paused {
 			res.Error = "paused by local input"
+			res.DurationMs = time.Since(start).Milliseconds()
 			return res
 		}
 		if a == nil {
 			res.Error = fmt.Sprintf("batch action %d missing", i)
+			res.DurationMs = time.Since(start).Milliseconds()
 			return res
 		}
-		overlaySetLabel(a.Label)
-		if a.Type == "type" || a.Type == "key" {
-			overlayTyping()
-		}
+		// Capsule auto-derives from the action + label (batch
+		// labels included); typed text/key combo never shown.
+		overlayAutoActivity(a.Type, a.Label)
 		if a.Type == "click" || a.Type == "drag" {
 			overlayRipple(a.X, a.Y)
 		}
-		if err := doInput(a); err != nil {
+		actionStart := time.Now()
+		err := doInput(a)
+		res.ActionMs = append(res.ActionMs, time.Since(actionStart).Milliseconds())
+		overlayActivityLinger()
+		if err != nil {
 			res.Error = err.Error()
+			res.DurationMs = time.Since(start).Milliseconds()
 			return res
 		}
 		if i+1 < len(actions) && a.Type != "wait" {
-			time.Sleep(120 * time.Millisecond) // human beat between actions
+			// Fast work default: a short settle after click/key so
+			// the app reacts; natural (demo) keeps the human beat.
+			switch {
+			case a.Speed == "natural":
+				time.Sleep(120 * time.Millisecond)
+			case a.Type == "click" || a.Type == "key":
+				time.Sleep(25 * time.Millisecond)
+			}
 		}
 	}
 	res.OK = true
+	if req.VerifyScreenshot {
+		shot := doScreenshot(req)
+		if shot.Error != "" {
+			res.OK = false
+			res.Error = "batch done but verify screenshot failed: " + shot.Error
+		} else {
+			res.ImageBase64 = shot.ImageBase64
+			res.Width, res.Height = shot.Width, shot.Height
+			res.ScreenWidth, res.ScreenHeight = shot.ScreenWidth, shot.ScreenHeight
+			res.Scale = shot.Scale
+			res.FrameHash = shot.FrameHash
+			res.Unchanged = shot.Unchanged
+			res.Region = shot.Region
+		}
+	}
+	res.DurationMs = time.Since(start).Milliseconds()
 	return res
 }
 
@@ -911,6 +1268,7 @@ const (
 	nifInfo         = 0x00000010
 	niifInfo        = 0x00000001
 	mfString        = 0x00000000
+	mfPopup         = 0x00000010
 	mfSeparator     = 0x00000800
 	mfGrayed        = 0x00000001
 	mfChecked       = 0x00000008
@@ -942,7 +1300,18 @@ const (
 	menuCheckUpdates
 	menuInstallUpdate
 	menuUpdateToggle
+	menuVoice
+	menuRulesRevokeAll
+	menuVoiceCancel
+	menuVoiceDownload
+	menuVoiceDelete
+	menuVoiceLangEN
+	menuVoiceLangFR
+	menuVoiceLangAR
 )
+
+// menuRuleBase starts the dynamic per-rule revoke item IDs.
+const menuRuleBase = 1000
 
 type guid struct{ a, b, c, d uint32 }
 
@@ -1054,6 +1423,16 @@ func tooltipText() string {
 		if st.approvals {
 			tip += " - approvals on"
 		}
+		if st.rulesCount > 0 {
+			tip += fmt.Sprintf(" - %d approval rules", st.rulesCount)
+		}
+	}
+	if voiceListening() {
+		tip = "MuseME 🎙 LISTENING - press hotkey to stop, Esc to cancel"
+	} else if st.voiceWorking > 0 {
+		tip = "MuseME 🎙 Muse is working on your voice request…"
+	} else if st.voicePending > 0 {
+		tip = "MuseME 🎙 voice request sent — waiting for Muse…"
 	}
 	if !st.controlUntil.IsZero() && time.Now().Before(st.controlUntil) {
 		tip = "MuseME SCREEN CONTROL ACTIVE until " +
@@ -1113,6 +1492,7 @@ func showMenu() {
 	connected, paused, mode, approvals := st.connected, st.paused, st.mode, st.approvals
 	agentVersion, roots, auditPath := st.version, st.roots, st.auditPath
 	paired, clientKeyFP := st.paired, st.clientKeyFP
+	rulesCache, rulesCount, rulesLastUsed := st.rules, st.rulesCount, st.rulesLastUsed
 	downFor := st.wd.DownDuration(time.Now())
 	st.mu.Unlock()
 
@@ -1134,6 +1514,39 @@ func showMenu() {
 			pairText = "Paired Muse: " + pairing.ShortFingerprint(clientKeyFP)
 		}
 		appendMenu(menu, mfString|mfGrayed, menuStatus, pairText)
+		rulesText := fmt.Sprintf("Approval rules: %d", rulesCount)
+		if rulesLastUsed != "" {
+			if t, err := time.Parse(time.RFC3339, rulesLastUsed); err == nil {
+				rulesText += " (last used " + t.Local().Format("Jan 2 15:04") + ")"
+			}
+		}
+		appendMenu(menu, mfString|mfGrayed, menuStatus, rulesText)
+	}
+	appendMenu(menu, mfSeparator, 0, "")
+	voiceText := "Push to talk to Muse"
+	if voiceListening() {
+		voiceText = "Muse is listening… press to stop (Esc cancels)"
+	}
+	appendMenu(menu, mfString, menuVoice, voiceText)
+	appendMenu(menu, mfString, menuVoiceDownload, "Download whisper voice (EN/FR/AR)")
+	appendMenu(menu, mfString, menuVoiceDelete, "Delete whisper voice model")
+	appendMenu(menu, mfString, menuVoiceLangEN, "Voice language: English")
+	appendMenu(menu, mfString, menuVoiceLangFR, "Voice language: Français")
+	appendMenu(menu, mfString, menuVoiceLangAR, "Voice language: العربية")
+	st.mu.Lock()
+	voicePending, voiceWorking, lastReply := st.voicePending, st.voiceWorking, st.lastVoiceReply
+	st.mu.Unlock()
+	if voicePending+voiceWorking > 0 {
+		state := "waiting for Muse"
+		if voiceWorking > 0 {
+			state = "Muse working"
+		}
+		appendMenu(menu, mfString, menuVoiceCancel,
+			fmt.Sprintf("Cancel voice request(s) (%d, %s)", voicePending+voiceWorking, state))
+	}
+	if lastReply != "" {
+		appendMenu(menu, mfString|mfGrayed, menuStatus,
+			"Last voice reply: "+truncate(lastReply, 70))
 	}
 	appendMenu(menu, mfSeparator, 0, "")
 	appendMenu(menu, mfString, menuPair, "Pair a Muse...")
@@ -1158,6 +1571,42 @@ func showMenu() {
 		approvalFlags |= mfChecked
 	}
 	appendMenu(menu, approvalFlags, menuApprovals, "Approval popups for sensitive commands")
+	// Approval rules manager: list + revoke one / revoke all.
+	{
+		sub, _, _ := procCreatePopupMenu.Call()
+		if len(rulesCache) == 0 {
+			appendMenu(sub, mfString|mfGrayed, menuStatus,
+				"No remembered rules — MuseME asks every time")
+		}
+		for i, r := range rulesCache {
+			if i >= 20 {
+				appendMenu(sub, mfString|mfGrayed, menuStatus,
+					fmt.Sprintf("… and %d more (revoke all below)", len(rulesCache)-20))
+				break
+			}
+			label := fmt.Sprintf("Revoke: %s %s %s (%s, uses %d",
+				r.Effect, r.Category, r.Target, r.Scope, r.Uses)
+			if r.MaxUses > 0 {
+				label += fmt.Sprintf("/%d", r.MaxUses)
+			}
+			if r.ExpiresAt != nil {
+				label += ", expires " + r.ExpiresAt.Local().Format("Jan 2")
+			}
+			label += ")"
+			if len([]rune(label)) > 110 {
+				label = string([]rune(label)[:109]) + "…"
+			}
+			appendMenu(sub, mfString, uintptr(menuRuleBase+i), label)
+		}
+		appendMenu(sub, mfSeparator, 0, "")
+		revokeAllFlags := uint32(mfString)
+		if rulesCount == 0 {
+			revokeAllFlags |= mfGrayed
+		}
+		appendMenu(sub, revokeAllFlags, menuRulesRevokeAll, "Revoke all approval rules")
+		appendMenu(menu, mfString|mfPopup, sub,
+			fmt.Sprintf("Approval rules (%d)", rulesCount))
+	}
 	appendMenu(menu, mfSeparator, 0, "")
 	allowFlags := uint32(mfString)
 	if allowScreenControl() {
@@ -1220,10 +1669,43 @@ func shellOpen(path string) {
 }
 
 func handleCommand(id uintptr) {
+	if id >= menuRuleBase && id < menuRuleBase+20 {
+		st.mu.Lock()
+		var rule *trayRule
+		if idx := int(id - menuRuleBase); idx < len(st.rules) {
+			r := st.rules[idx]
+			rule = &r
+		}
+		st.mu.Unlock()
+		if rule != nil {
+			label := rule.Effect + " " + rule.Category + " " + rule.Target
+			go revokeRule(rule.ID, label)
+		}
+		return
+	}
 	st.mu.Lock()
 	paused, mode, approvals := st.paused, st.mode, st.approvals
 	st.mu.Unlock()
 	switch id {
+	case menuRulesRevokeAll:
+		go revokeAllRules()
+	case menuVoice:
+		voicePress()
+	case menuVoiceCancel:
+		go cancelVoiceRequests()
+	case menuVoiceDownload:
+		go ensureWhisperDownload()
+	case menuVoiceDelete:
+		go deleteWhisper()
+	case menuVoiceLangEN:
+		cfg.VoiceLanguage = "en"
+		_ = saveTrayConfig()
+	case menuVoiceLangFR:
+		cfg.VoiceLanguage = "fr"
+		_ = saveTrayConfig()
+	case menuVoiceLangAR:
+		cfg.VoiceLanguage = "ar"
+		_ = saveTrayConfig()
 	case menuPause:
 		go func() {
 			_, _ = apiCall("POST", "/v1/control", map[string]any{"paused": !paused})
@@ -1242,6 +1724,10 @@ func handleCommand(id uintptr) {
 		}()
 	case menuAllowControl:
 		next := !allowScreenControl()
+		go func() {
+			_, _ = apiCall("POST", "/v1/control",
+				map[string]any{"screen_control_allowed": next})
+		}()
 		if err := setAllowScreenControl(next); err != nil {
 			balloon("MuseME", "Could not save tray setting: "+err.Error())
 			break
@@ -1309,6 +1795,13 @@ func wndProc(h uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case message == wmTrayIcon:
 		if lParam == wmRButtonUp || lParam == wmLButtonUp {
 			showMenu()
+		}
+		return 0
+	case message == wmHotkey:
+		if wParam == voiceHotkeyID {
+			voicePress()
+		} else if wParam == voiceEscID {
+			voiceCancel("Esc")
 		}
 		return 0
 	case message == wmCommand:
@@ -1442,7 +1935,7 @@ func readCappedOutput(path string) string {
 // stdout/stderr/exit code to files there, and the tray returns
 // them and deletes the dir.
 func doExecElevated(req *traySessionRequest) traySessionResult {
-	res := traySessionResult{ID: req.ID, ExitCode: -1}
+	res := traySessionResult{ID: req.ID, ExitCode: -1, Decision: req.Decision}
 	timeoutSec := req.TimeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = 120
@@ -1450,7 +1943,12 @@ func doExecElevated(req *traySessionRequest) traySessionResult {
 	if timeoutSec > 600 {
 		timeoutSec = 600
 	}
-	balloon("MuseME elevated exec", "Approval needed: elevated command")
+	if !req.Preapproved {
+		// Legacy/agentless path only: agent-gated requests arrive
+		// preapproved after the flexible card. Elevation is
+		// never-remember either way; UAC still follows.
+		balloon("MuseME elevated exec", "Approval needed: elevated command")
+	}
 	text := "Your Muse requests ELEVATED execution\n"
 	if req.Reason != "" {
 		text += "\nReason: " + req.Reason + "\n"
@@ -1458,7 +1956,7 @@ func doExecElevated(req *traySessionRequest) traySessionResult {
 	text += fmt.Sprintf("\nCommand:\n%s\n\nWorking directory: %s\nTimeout: %ds\n\n"+
 		"WARNING: This will run as administrator after UAC.\n\nApprove?",
 		elevated.TruncateDisplay(req.Command, 1000), req.Cwd, timeoutSec)
-	if !showPrompt(promptSpec{
+	if !req.Preapproved && !showPrompt(promptSpec{
 		title:    "Elevated execution",
 		subtitle: req.Reason,
 		body:     "Your Muse requests ELEVATED execution:",
@@ -1468,7 +1966,8 @@ func doExecElevated(req *traySessionRequest) traySessionResult {
 			{"Timeout", fmt.Sprintf("%ds", timeoutSec)},
 		},
 		warning:       "This will run as administrator after UAC.",
-		approveLabel:  "Run elevated",
+		approveLabel:  "Run once",
+		denyLabel:     "Deny once",
 		glyph:         "🛡",
 		accent:        colRed,
 		timeout:       180 * time.Second,
@@ -1568,14 +2067,20 @@ type bitmapInfo struct {
 	colors [1]uint32
 }
 
-// doScreenshot captures the primary screen via GDI, downscales to max
-// width 1920, JPEG-encodes and base64s it. Input coordinates are in
-// original screen pixels; scale maps image px to screen px
-// (screen = image / scale). A locked screen or the UAC secure desktop
+// doScreenshot captures the primary screen via GDI. Fast default:
+// max width 1280, JPEG q60 (routine control loop); -full asks for
+// 1920/q85. Optional region crop (screen px) and unchanged-frame
+// detection: when IfChangedHash matches the exact cropped pixels,
+// no image is re-sent. Input coordinates are in original screen
+// pixels; scale maps image px to screen px (screen = region origin
+// + image / scale). A locked screen or the UAC secure desktop
 // yields a black/failed capture - by Windows design.
 func doScreenshot(req *traySessionRequest) traySessionResult {
 	res := traySessionResult{ID: req.ID}
-	overlayLooking()
+	start := time.Now()
+	defer func() { res.DurationMs = time.Since(start).Milliseconds() }()
+	overlayAutoActivity("screenshot", "")
+	defer overlayActivityLinger()
 	if !overlayAffinityOK() {
 		// Display affinity unavailable: hide overlay around capture.
 		overlaySetVisibleForCapture(false)
@@ -1629,41 +2134,32 @@ func doScreenshot(req *traySessionRequest) traySessionResult {
 	}
 	maxWidth := req.MaxWidth
 	if maxWidth <= 0 {
-		maxWidth = 1920
+		maxWidth = screen.DefaultMaxWidth
 	}
 	quality := req.Quality
 	if quality <= 0 {
-		quality = 80
+		quality = screen.DefaultQuality
 	}
-	scale := 1.0
-	outW, outH := width, height
-	if width > maxWidth {
-		scale = float64(maxWidth) / float64(width)
-		outW = maxWidth
-		outH = int(float64(height)*scale + 0.5)
-		if outH < 1 {
-			outH = 1
-		}
+	region := screen.Region{}
+	if req.Region != nil {
+		region = *req.Region
 	}
-	img := image.NewRGBA(image.Rect(0, 0, outW, outH))
-	for y := 0; y < outH; y++ {
-		sy := int(float64(y) / scale)
-		if sy >= height {
-			sy = height - 1
-		}
-		for x := 0; x < outW; x++ {
-			sx := int(float64(x) / scale)
-			if sx >= width {
-				sx = width - 1
-			}
-			src := (sy*width + sx) * 4
-			dst := img.PixOffset(x, y)
-			img.Pix[dst+0] = bits[src+2] // R (source BGRA)
-			img.Pix[dst+1] = bits[src+1] // G
-			img.Pix[dst+2] = bits[src+0] // B
-			img.Pix[dst+3] = 255
-		}
+	clamped, okRegion := screen.ClampRegion(region, width, height)
+	if !okRegion {
+		res.Error = "screenshot region outside the screen"
+		return res
 	}
+	res.Region = &clamped
+	res.FrameHash = screen.FrameHash(bits, width, height, clamped)
+	res.ScreenWidth, res.ScreenHeight = width, height
+	if req.IfChangedHash != "" && req.IfChangedHash == res.FrameHash {
+		// Identical frame: do not re-send or re-read it.
+		res.OK = true
+		res.Unchanged = true
+		_, _, res.Scale = screen.OutputSize(clamped.W, clamped.H, maxWidth)
+		return res
+	}
+	img, scale := screen.RenderBGRA(bits, width, height, clamped, maxWidth)
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: quality}); err != nil {
 		res.Error = "jpeg encode failed: " + err.Error()
@@ -1671,8 +2167,7 @@ func doScreenshot(req *traySessionRequest) traySessionResult {
 	}
 	res.OK = true
 	res.ImageBase64 = base64.StdEncoding.EncodeToString(buf.Bytes())
-	res.Width, res.Height = outW, outH
-	res.ScreenWidth, res.ScreenHeight = width, height
+	res.Width, res.Height = img.Bounds().Dx(), img.Bounds().Dy()
 	res.Scale = scale
 	return res
 }
@@ -1752,12 +2247,22 @@ func moveTo(x, y int) error {
 		absCoord(x, w), absCoord(y, h), 0))
 }
 
-// humanMoveTo travels along an eased Bezier trajectory at ~100
-// steps/sec, duration scaled by distance, with a subtle
-// overshoot+settle on long moves. speed "fast" teleports.
+// humanMoveTo moves the cursor. Fast is the default for work:
+// teleport with a short settle so hover/click targets register.
+// speed "natural" is the demo option: eased Bezier trajectory at
+// ~100 steps/sec, duration scaled by distance, subtle
+// overshoot+settle on long moves.
 func humanMoveTo(x, y int, speed string) error {
-	if speed == "fast" {
-		return moveTo(x, y)
+	if speed != "natural" {
+		var pt point
+		procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+		if err := moveTo(x, y); err != nil {
+			return err
+		}
+		if pt.x != int32(x) || pt.y != int32(y) {
+			time.Sleep(15 * time.Millisecond)
+		}
+		return nil
 	}
 	var pt point
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -1995,10 +2500,17 @@ func doInput(a *trayInputAction) error {
 			return err
 		}
 		time.Sleep(80 * time.Millisecond)
-		if a.Speed == "fast" {
-			if err := moveTo(a.X2, a.Y2); err != nil {
-				_ = sendInputs(mouseEventBytes(up, 0, 0, 0))
-				return err
+		if a.Speed != "natural" {
+			// Fast drag: a few intermediate steps so apps that
+			// track drag movement still see a path.
+			for i := 1; i <= 4; i++ {
+				mx := a.X + (a.X2-a.X)*i/4
+				my := a.Y + (a.Y2-a.Y)*i/4
+				if err := moveTo(mx, my); err != nil {
+					_ = sendInputs(mouseEventBytes(up, 0, 0, 0))
+					return err
+				}
+				time.Sleep(15 * time.Millisecond)
 			}
 		} else {
 			dx, dy := float64(a.X2-a.X), float64(a.Y2-a.Y)
@@ -2142,6 +2654,7 @@ func main() {
 		balloon("MuseME", "Warning: physical-input pause hooks unavailable.")
 	}
 	addTrayIcon()
+	registerVoiceHotkey()
 	go pollLoop()
 	go addrRefreshLoop()
 	go updateCheckLoop()

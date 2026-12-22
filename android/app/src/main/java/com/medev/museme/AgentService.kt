@@ -25,6 +25,7 @@ class AgentService : Service() {
 
     private var server: AgentServer? = null
     private lateinit var audit: AuditLog
+    @Volatile private var mediaProjectionFgsActive: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -132,6 +133,9 @@ class AgentService : Service() {
         // so nothing outlives the agent. Same for screen control:
         // overlay, capture and projection die with the service.
         ConsentManager.cancelAll(this)
+        // Session approval rules + snoozes die with the agent.
+        ApprovalRuleStore.endSession(this, "agent session ended: $reason")
+        VoiceSession.cancel()
         ControlManager.stop(this, reason)
         server?.stop()
         server = null
@@ -145,9 +149,19 @@ class AgentService : Service() {
         return when {
             AgentRuntime.running && Prefs.isPaused(this) ->
                 "Paused — $address (status only)"
+            AgentRuntime.running && ControlManager.isSuspended() ->
+                "Control suspended (${ControlManager.state.suspendReason}) — " +
+                    "unlock to resume"
+            AgentRuntime.running && ControlManager.isActive() ->
+                "Screen control active — $address"
             AgentRuntime.running -> "Listening on $address"
             else -> "Not listening"
         }
+    }
+
+    /** Control session changed state: refresh the FGS notification. */
+    fun refreshControlNotification() {
+        refreshNotification()
     }
 
     private fun ensureChannel() {
@@ -182,6 +196,20 @@ class AgentService : Service() {
             Intent(this, AgentService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        // Voice push-to-talk: opens MainActivity straight into
+        // listening (on-device only; see VoiceSession). The mic is
+        // only ever opened from that foreground activity.
+        val voiceIntent = PendingIntent.getActivity(
+            this, 3,
+            Intent(this, MainActivity::class.java)
+                .setAction(MainActivity.ACTION_VOICE)
+                .addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                ),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
         return Notification.Builder(this, CHANNEL_AGENT)
             .setSmallIcon(R.drawable.ic_stat_museme)
             .setContentTitle("MuseME")
@@ -199,6 +227,9 @@ class AgentService : Service() {
             .addAction(
                 Notification.Action.Builder(null, "Stop", stopIntent).build(),
             )
+            .addAction(
+                Notification.Action.Builder(null, "Voice", voiceIntent).build(),
+            )
             .build()
     }
 
@@ -206,7 +237,7 @@ class AgentService : Service() {
         // minSdk 30: the typed overload (API 29+) is always available.
         // Keep the mediaProjection type while a capture session is
         // live so a stray start intent cannot strip it mid-session.
-        val type = if (ControlManager.isActive()) {
+        val type = if (mediaProjectionFgsActive || ControlManager.hasProjection()) {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         } else {
@@ -223,6 +254,7 @@ class AgentService : Service() {
      * service never holds capture privileges ambiently.
      */
     fun setMediaProjectionFgs(active: Boolean) {
+        mediaProjectionFgsActive = active
         try {
             val type = if (active) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or

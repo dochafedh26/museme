@@ -4,4 +4,4 @@
 package version
 
 // Version is the MuseME release version.
-const Version = "1.0.0"
+const Version = "1.2.0"
