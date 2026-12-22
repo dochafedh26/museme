@@ -377,16 +377,34 @@ func validateReason(reason string) error {
 // category. Delete, git push and install canonicalize to the
 // hard-coded never-remember list, so they can never be remembered
 // even though other sensitive commands can (exact command only).
+// Order matters: first match wins, so the never-remember categories
+// come first — a mixed command like "iex $x; Remove-Item y" must
+// classify as delete, never as a rememberable category.
+//
+// Encoded/dynamic code: the exec command already runs in PowerShell,
+// so a nested -EncodedCommand (or -enc/-ec/-e alias), iex /
+// Invoke-Expression (backtick-obfuscated spellings included),
+// [scriptblock]::Create or a FromBase64String decode has no routine
+// build use and always cards. EncodedCommand requires an actual
+// payload (variable or base64-looking token) so merely mentioning
+// the flag in a search or commit message does not card; the short
+// iex alias likewise must sit in command position. Bare
+// "python -c" is a routine dev one-liner and does not card — only
+// python -c carrying network/subprocess/delete/eval-style payload
+// markers does. These are tripwires, not a sandbox: obfuscation
+// beyond this (string concatenation, aliases) can still evade them,
+// which is why the consent card shows the exact command.
 var sensitivePatterns = []struct {
 	category  string
 	canonical string
 	re        *regexp.Regexp
 }{
 	{"delete files", rules.CatDelete, regexp.MustCompile(`(?i)\b(remove-item|rmdir|del|erase|clear-content)\b`)},
-	{"move/rename files", "exec_move", regexp.MustCompile(`(?i)\b(move-item|rename-item)\b`)},
 	{"git push / destructive git", rules.CatGitPush, regexp.MustCompile(`(?i)\bgit\s+(push|reset\s+--hard|clean\s+-[a-z]*f|branch\s+-D)\b`)},
 	{"install software/packages", rules.CatInstall, regexp.MustCompile(`(?i)\b(winget|choco|scoop)\s+install\b|\b(npm|pip|pip3|gem|cargo|dotnet)\s+(install|add)\b|\bmsiexec\b`)},
-	{"download from network", "exec_download", regexp.MustCompile(`(?i)\b(invoke-webrequest|invoke-restmethod|iwr|curl|wget|bitsadmin|start-bitstransfer)\b`)},
+	{"encoded / dynamic code execution", "exec_code", regexp.MustCompile(`(?im)(?:\b(?:powershell|pwsh)(?:\.exe)?\b[^;|]*\s-{1,2}(?:e|ec|en|enc\w*)\b|(?:^|[\s;|&])-{1,2}(?:ec|enc|encodedcommand)\b)\s*[:=]?\s*(?:\$|['"]?[A-Za-z0-9+/]{12,}={0,2}(?:\s|$|['"]))|\bi\x60?nvoke\x60?-\x60?e\x60?xpression\b|(?:^|[;|&({=]\s*|\$\(\s*)i\x60?e\x60?x\b|\[scriptblock\]::create\b|\[convert\]::frombase64string\b|\b(?:python3?|py)(?:\.exe)?\b[^;|]*\s-c\b[^|]*(?:urllib|urlopen|requests\.|socket|subprocess|os\.system|os\.popen|os\.remove|os\.unlink|rmtree|eval\s*\(|exec\s*\(|__import__|b64decode|ctypes|winreg)`)},
+	{"download from network", "exec_download", regexp.MustCompile(`(?im)\b(invoke-webrequest|invoke-restmethod|iwr|curl|wget|bitsadmin|start-bitstransfer|downloadstring|downloadfile|downloaddata|downloadstringasync|downloadfileasync|getstringasync|getbytearrayasync|getstreamasync|aria2c)\b|net\.webclient\b|\bcertutil(?:\.exe)?\b[^;|]*\s-(?:urlcache|decode\w*)\b|(?:^|[;|&]\s*)irm\b`)},
+	{"move/rename files", "exec_move", regexp.MustCompile(`(?i)\b(move-item|rename-item)\b`)},
 	{"start/stop processes", "exec_process", regexp.MustCompile(`(?i)\b(start-process|stop-process|taskkill|kill)\b`)},
 	{"system configuration change", "exec_system", regexp.MustCompile(`(?i)\b(new-service|start-service|restart-service|schtasks\s+/(create|delete|change)|set-itemproperty\s+hklm:|new-itemproperty\s+hklm:)\b`)},
 }
@@ -930,6 +948,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ []byte) 
 	out["voice_working"] = voiceWorking
 	out["voice_replies"] = voiceReplies
 	out["voice_speaking"] = voiceRT().Speaking()
+	addVoiceLatencyStatus(out, s)
 	s.screenMu.Lock()
 	if s.screenKnown {
 		out["screen_control_allowed"] = s.screenAllowed
@@ -2633,6 +2652,7 @@ func serve(cfgPath string) error {
 	mux.HandleFunc("/v1/rules/revoke", s.auth(true, "tray", s.handleRulesRevoke))
 	mux.HandleFunc("/v1/rules/clear-session", s.auth(true, "tray", s.handleRulesClearSession))
 	mux.HandleFunc("/v1/control", s.auth(true, "tray", s.handleControl))
+	mux.HandleFunc("/v1/roots/change", s.auth(true, "tray", s.handleRootsChange))
 	// Session: client submits (pause checked in handler so control_stop
 	// still works while paused); tray polls and posts results.
 	// Pairing: tray opens/revokes; /v1/pair itself is token-gated

@@ -34,6 +34,16 @@ import java.util.UUID
  * log records length + SHA-256 only. A voice session is an
  * instruction to interpret, never consent.
  *
+ * Latency (v0.4.4): speaking/first+last partial/final/local
+ * ack ("Muse heard you", shown instantly on final)/client
+ * ack/reply timestamps ride the session, wait-event, status
+ * and inbox JSON (plus a latency_ms summary), and a partial
+ * that looks like a simple launch carries an intent_hint
+ * (metadata only, never executed; see [VoiceIntentHintLogic]).
+ * Duplicate finals are deduped by session_id end to end: the
+ * transition fires once, timestamps never move on a repeat,
+ * and the inbox queues at most one item per session_id.
+ *
  * Wire endpoints (signed like every client endpoint, pause
  * blocks session writes; status + voice/wait still report /
  * wake on the alert while paused, Windows parity):
@@ -74,6 +84,57 @@ enum class VoiceSessionState(val wire: String) {
     }
 }
 
+/**
+ * Shared latency JSON (v0.4.4) for session/event/status/inbox:
+ * absolute RFC3339 stamps (null until reached) plus latency_ms
+ * deltas for the stages that have both endpoints.
+ */
+object VoiceLatencyJson {
+    fun putStamps(
+        json: JSONObject,
+        speakingAtMs: Long?,
+        firstPartialAtMs: Long?,
+        lastPartialAtMs: Long?,
+        finalAtMs: Long?,
+        localAckAtMs: Long?,
+        ackAtMs: Long?,
+        replyAtMs: Long?,
+    ): JSONObject {
+        fun stamp(key: String, atMs: Long?) {
+            if (atMs != null) {
+                json.put(key, Proto.rfc3339(atMs))
+            } else {
+                json.put(key, JSONObject.NULL)
+            }
+        }
+        stamp("speaking_at", speakingAtMs)
+        stamp("partial_at", firstPartialAtMs)
+        stamp("first_partial_at", firstPartialAtMs)
+        stamp("last_partial_at", lastPartialAtMs)
+        stamp("final_at", finalAtMs)
+        stamp("local_ack_at", localAckAtMs)
+        stamp("heard_at", localAckAtMs)
+        stamp("ack_at", ackAtMs)
+        stamp("reply_at", replyAtMs)
+        stamp("replied_at", replyAtMs)
+        val latency = JSONObject()
+        fun delta(key: String, fromMs: Long?, toMs: Long?) {
+            if (fromMs != null && toMs != null && toMs >= fromMs) {
+                latency.put(key, toMs - fromMs)
+            }
+        }
+        delta("speaking_to_partial_ms", speakingAtMs, firstPartialAtMs)
+        delta("speaking_to_final_ms", speakingAtMs, finalAtMs)
+        delta("partial_to_final_ms", firstPartialAtMs, finalAtMs)
+        delta("final_to_local_ack_ms", finalAtMs, localAckAtMs)
+        delta("final_to_ack_ms", finalAtMs, ackAtMs)
+        delta("final_to_reply_ms", finalAtMs, replyAtMs)
+        delta("speaking_to_reply_ms", speakingAtMs, replyAtMs)
+        json.put("latency_ms", latency)
+        return json
+    }
+}
+
 data class VoiceSessionRecord(
     val id: String,
     var language: String,
@@ -91,6 +152,18 @@ data class VoiceSessionRecord(
     /** Voice-inbox item queued from the final transcript. */
     var inboxId: String? = null,
     var reply: String = "",
+    // Latency stamps (v0.4.4); speaking = session start.
+    var speakingAtMs: Long = createdAtMs,
+    var firstPartialAtMs: Long? = null,
+    var lastPartialAtMs: Long? = null,
+    var finalAtMs: Long? = null,
+    /** Instant local "Muse heard you" ack on final. */
+    var localAckAtMs: Long? = null,
+    /** Paired Muse claimed the inbox item (working). */
+    var ackAtMs: Long? = null,
+    var replyAtMs: Long? = null,
+    /** Partial simple-launch hint; metadata only. */
+    var intentHint: VoiceIntentHint? = null,
 ) {
     val speaking: Boolean get() = state == VoiceSessionState.SPEAKING
 
@@ -106,6 +179,7 @@ data class VoiceSessionRecord(
     fun toJson(): JSONObject {
         val json = JSONObject()
             .put("id", id)
+            .put("session_id", id)
             .put("state", state.wire)
             .put("status", state.wire)
             .put("speaking_alert", speaking)
@@ -125,6 +199,19 @@ data class VoiceSessionRecord(
         }
         inboxId?.let { json.put("inbox_id", it) }
         if (state == VoiceSessionState.REPLIED) json.put("reply", reply)
+        json.put("local_ack", localAckAtMs != null)
+        if (localAckAtMs != null) {
+            json.put("local_ack_text", VoiceRealtime.LOCAL_ACK_TEXT)
+        }
+        if (intentHint != null) {
+            json.put("intent_hint", intentHint!!.toJson())
+        } else {
+            json.put("intent_hint", JSONObject.NULL)
+        }
+        VoiceLatencyJson.putStamps(
+            json, speakingAtMs, firstPartialAtMs, lastPartialAtMs,
+            finalAtMs, localAckAtMs, ackAtMs, replyAtMs,
+        )
         return json
     }
 }
@@ -145,6 +232,15 @@ data class VoiceWaitEvent(
     val source: String,
     val atMs: Long,
     var inboxId: String? = null,
+    // Latency snapshot at publish time (v0.4.4).
+    val speakingAtMs: Long? = null,
+    val firstPartialAtMs: Long? = null,
+    val lastPartialAtMs: Long? = null,
+    val finalAtMs: Long? = null,
+    val localAckAtMs: Long? = null,
+    val ackAtMs: Long? = null,
+    val replyAtMs: Long? = null,
+    var intentHint: VoiceIntentHint? = null,
 ) {
     fun toJson(): JSONObject {
         val json = JSONObject()
@@ -156,6 +252,19 @@ data class VoiceWaitEvent(
             .put("at", Proto.rfc3339(atMs))
         if (transcript.isNotEmpty()) json.put("transcript", transcript)
         inboxId?.let { json.put("inbox_id", it) }
+        json.put("local_ack", localAckAtMs != null)
+        if (localAckAtMs != null) {
+            json.put("local_ack_text", VoiceRealtime.LOCAL_ACK_TEXT)
+        }
+        if (intentHint != null) {
+            json.put("intent_hint", intentHint!!.toJson())
+        } else {
+            json.put("intent_hint", JSONObject.NULL)
+        }
+        VoiceLatencyJson.putStamps(
+            json, speakingAtMs, firstPartialAtMs, lastPartialAtMs,
+            finalAtMs, localAckAtMs, ackAtMs, replyAtMs,
+        )
         return json
     }
 }
@@ -204,6 +313,14 @@ class VoiceSessionCore(
                     source = record.source,
                     atMs = nowMs,
                     inboxId = record.inboxId,
+                    speakingAtMs = record.speakingAtMs,
+                    firstPartialAtMs = record.firstPartialAtMs,
+                    lastPartialAtMs = record.lastPartialAtMs,
+                    finalAtMs = record.finalAtMs,
+                    localAckAtMs = record.localAckAtMs,
+                    ackAtMs = record.ackAtMs,
+                    replyAtMs = record.replyAtMs,
+                    intentHint = record.intentHint,
                 ),
             )
             while (events.size > VoiceRealtime.MAX_EVENTS) {
@@ -219,6 +336,9 @@ class VoiceSessionCore(
             for (event in events) {
                 if (event.sessionId == sessionId) {
                     event.transcript = ""
+                    // Hint target is derived from the transcript:
+                    // it must not outlive it either.
+                    event.intentHint = null
                 }
             }
         }
@@ -340,6 +460,15 @@ class VoiceSessionCore(
         record.partialTranscript = clean
         record.seq = seq ?: (record.seq + 1)
         record.updatedAtMs = nowMs
+        if (clean.isNotEmpty()) {
+            if (record.firstPartialAtMs == null) {
+                record.firstPartialAtMs = nowMs
+            }
+            record.lastPartialAtMs = nowMs
+            // Recomputed per partial: a launch-looking start
+            // that grows into a sentence drops the hint.
+            record.intentHint = VoiceIntentHintLogic.fromPartial(clean)
+        }
         if (clean.isNotEmpty()) publish("partial", record, clean, nowMs)
         onEvent(
             "voice_session", auditDetail(record),
@@ -384,6 +513,12 @@ class VoiceSessionCore(
         if (clean.length > VoiceInbox.MAX_TRANSCRIPT_CHARS) return null
         if (seq != null && seq < record.seq) return null
         record.state = VoiceSessionState.FINAL
+        record.finalAtMs = nowMs
+        // Instant local ack: the device shows/posts
+        // "Muse heard you" as part of this transition
+        // (VoiceController/MainActivity), before any network
+        // ack/reply from the paired Muse.
+        record.localAckAtMs = nowMs
         record.finalTranscript = clean
         record.partialTranscript = clean
         record.confidence = confidence ?: record.confidence
@@ -416,6 +551,28 @@ class VoiceSessionCore(
     }
 
     /**
+     * Muse acked/claimed the inbox item: stamp ack_at once
+     * (duplicate ack never moves it) and publish an ack event
+     * (no transcript) so waiters see final->ack latency.
+     */
+    @Synchronized
+    fun markAckedByInbox(inboxId: String, nowMs: Long): VoiceSessionRecord? {
+        prune(nowMs)
+        val record = sessions.firstOrNull { it.inboxId == inboxId }
+            ?: return null
+        if (record.state != VoiceSessionState.FINAL ||
+            record.ackAtMs != null
+        ) {
+            return record
+        }
+        record.ackAtMs = nowMs
+        record.updatedAtMs = nowMs
+        publish("ack", record, "", nowMs)
+        onEvent("voice_session", auditDetail(record), "acked status=working")
+        return record
+    }
+
+    /**
      * Muse replied (via the existing inbox reply): transcript
      * deleted immediately, reply kept until delivered/expiry.
      */
@@ -428,12 +585,20 @@ class VoiceSessionCore(
         prune(nowMs)
         val record = sessions.firstOrNull { it.inboxId == inboxId }
             ?: return null
+        val firstReply = record.state != VoiceSessionState.REPLIED
         record.state = VoiceSessionState.REPLIED
+        if (firstReply) {
+            record.replyAtMs = nowMs
+            // Reply without a prior ack still implies the claim.
+            if (record.ackAtMs == null) record.ackAtMs = nowMs
+        }
+        record.intentHint = null
         scrubEvents(record.id)
         record.reply = replyText.trim().take(VoiceInbox.MAX_REPLY_CHARS)
         record.partialTranscript = ""
         record.finalTranscript = ""
         record.updatedAtMs = nowMs
+        if (firstReply) publish("replied", record, "", nowMs)
         onEvent(
             "voice_session", auditDetail(record),
             "replied reply_len=${record.reply.length} " +
@@ -466,6 +631,7 @@ class VoiceSessionCore(
             return null
         }
         record.state = VoiceSessionState.CANCELLED
+        record.intentHint = null
         record.partialTranscript = ""
         record.finalTranscript = ""
         record.updatedAtMs = nowMs
@@ -490,6 +656,7 @@ class VoiceSessionCore(
         val record = sessions.firstOrNull { it.id == id } ?: return null
         if (!record.speaking) return null
         record.state = VoiceSessionState.ERROR
+        record.intentHint = null
         record.partialTranscript = ""
         record.updatedAtMs = nowMs
         scrubEvents(record.id)
@@ -509,6 +676,7 @@ class VoiceSessionCore(
         for (record in sessions) {
             if (record.isStaleSpeaking(nowMs)) {
                 record.state = VoiceSessionState.EXPIRED
+                record.intentHint = null
                 record.partialTranscript = ""
                 record.updatedAtMs = nowMs
                 scrubEvents(record.id)
@@ -548,6 +716,8 @@ object VoiceRealtime {
     const val HEARTBEAT_MS = 2_000L
     /** Speaking alert dies after this long without heartbeat. */
     const val STALE_SPEAKING_MS = 20_000L
+    /** Instant local ack shown/posted on final (v0.4.4). */
+    const val LOCAL_ACK_TEXT = "Muse heard you"
 
     private var core: VoiceSessionCore? = null
 
@@ -619,6 +789,14 @@ object VoiceRealtime {
     @Synchronized
     fun linkInbox(ctx: Context, id: String, inboxId: String): Boolean =
         core(ctx).linkInbox(id, inboxId, System.currentTimeMillis())
+
+    @Synchronized
+    fun markAckedByInbox(
+        ctx: Context,
+        inboxId: String,
+    ): VoiceSessionRecord? = core(ctx).markAckedByInbox(
+        inboxId, System.currentTimeMillis(),
+    )
 
     @Synchronized
     fun markRepliedByInbox(

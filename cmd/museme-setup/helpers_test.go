@@ -416,3 +416,91 @@ func TestClockSkewWarning(t *testing.T) {
 		t.Fatal("10m skew should warn")
 	}
 }
+
+func TestMuseOnboardingPromptUnpaired(t *testing.T) {
+	p := MuseOnboardingPrompt(`C:\Users\me\MuseMEWorkspace`, false)
+	for _, want := range []string{
+		"You are the brain; MuseME is only your arms, eyes and ears",
+		"https://github.com/dochafedh26/museme/blob/v" + Version + "/skill/SKILL.md",
+		"museme-client " + Version,
+		"https://github.com/dochafedh26/museme/releases/tag/v" + Version,
+		"SHA256SUMS",
+		"~/.local/bin/museme-client",
+		"Preserve any existing ~/.config/museme pairing/config",
+		"same tailnet as my PC",
+		"Never ask me for my Tailscale or Windows password",
+		"ask me for a fresh pairing code",
+		"tray icon > Pair a Muse",
+		"single-use, expires in " + PairingHintWindow,
+		"approve the matching confirmation on the PC",
+		"run `status`",
+		`Shared folder on my PC: C:\Users\me\MuseMEWorkspace`,
+		"do not claim success until `status` succeeds",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("unpaired prompt missing %q:\n%s", want, p)
+		}
+	}
+	// No pairing code/token is baked in: the tray mints it later.
+	if strings.Contains(p, "<code>") || strings.Contains(strings.ToLower(p), "pairing code:") {
+		t.Errorf("prompt must not embed a pairing code:\n%s", p)
+	}
+	// Steps are ordered skill -> client -> tailscale -> pair.
+	order := []string{"1. Install or update the MuseME skill", "2. Install or update museme-client",
+		"3. Check that your VM", "4. When steps 1-3 are ready"}
+	last := -1
+	for _, s := range order {
+		i := strings.Index(p, s)
+		if i <= last {
+			t.Fatalf("prompt steps out of order at %q:\n%s", s, p)
+		}
+		last = i
+	}
+}
+
+func TestMuseOnboardingPromptPairedAndNoWorkspace(t *testing.T) {
+	p := MuseOnboardingPrompt("  ", true)
+	for _, want := range []string{
+		"Setup kept my existing pairing, so run `status` first",
+		"Only if status shows the pairing is missing/revoked",
+		"ask me for a fresh pairing code",
+	} {
+		if !strings.Contains(p, want) {
+			t.Errorf("paired prompt missing %q:\n%s", want, p)
+		}
+	}
+	if strings.Contains(p, "Shared folder on my PC:") {
+		t.Errorf("empty workspace must not print a shared-folder line:\n%s", p)
+	}
+	if strings.Contains(p, "\n\n\n") {
+		t.Errorf("prompt has a triple blank line:\n%q", p)
+	}
+}
+
+func TestDoneScreenTextAndCopyLabel(t *testing.T) {
+	h, body := DoneScreenText(false)
+	if !strings.Contains(h, "give this prompt to your Muse") ||
+		!strings.Contains(body, "paste it into your Muse chat") ||
+		!strings.Contains(body, "pairing code from the tray icon") {
+		t.Fatalf("unpaired done text: %q / %q", h, body)
+	}
+	h, body = DoneScreenText(true)
+	if !strings.Contains(h, "Pairing kept") || !strings.Contains(body, "connect right away") {
+		t.Fatalf("paired done text: %q / %q", h, body)
+	}
+	cases := []struct {
+		paired bool
+		state  string
+		want   string
+	}{
+		{false, "", "Copy prompt for Muse"},
+		{true, "", "Copy update prompt for Muse"},
+		{false, "copied", "Copied ✓ — paste it to Muse"},
+		{true, "failed", "Copy failed — text selected, Ctrl+C"},
+	}
+	for _, c := range cases {
+		if got := CopyPromptButtonLabel(c.paired, c.state); got != c.want {
+			t.Errorf("CopyPromptButtonLabel(%v,%q) = %q, want %q", c.paired, c.state, got, c.want)
+		}
+	}
+}

@@ -277,6 +277,105 @@ func Parse(transcript string, confidence float64) Result {
 	return res
 }
 
+// Hint is a prepare-only intent classification for realtime
+// voice events (v1.2.2 latency): the speaking event prewarms
+// Muse, a partial like "open face…" already carries
+// {launch, target:"face"} so Muse can prepare (e.g. resolve the
+// app) while the user finishes speaking. A hint is metadata
+// only — it never executes, never approves, and Muse still
+// interprets the final transcript naturally; every resulting
+// action still hits its consent gate. Forbidden asks
+// (approve/delete/elevate/…) deliberately get no hint.
+type Hint struct {
+	Kind   string // launch|status|pause|stop_control|screenshot|… or ""
+	App    string // allowlisted app key when known (vscode|browser|…)
+	Target string // spoken launch target, normalized, capped
+}
+
+// IntentHint classifies a partial or final transcript for
+// prepare-only metadata. Unlike Parse it never denies: unknown
+// free-form speech simply has no hint and is forwarded as-is.
+func IntentHint(transcript string) Hint {
+	norm := Normalize(transcript)
+	if norm == "" {
+		return Hint{}
+	}
+	res := Parse(transcript, -1)
+	switch res.Intent.Kind {
+	case IntentForbidden:
+		return Hint{}
+	case IntentOpenApp:
+		return Hint{Kind: "launch", App: res.Intent.App, Target: res.Intent.App}
+	case IntentStatus, IntentPause, IntentResume, IntentStopControl,
+		IntentStartControl, IntentScreenshot, IntentTypeText,
+		IntentSetClipboard:
+		return Hint{Kind: string(res.Intent.Kind)}
+	}
+	if norm == "open" || norm == "launch" || norm == "ouvre" ||
+		norm == "lance" || norm == "افتح" || norm == "شغل" {
+		return Hint{Kind: "launch"}
+	}
+	if strings.HasPrefix(norm, "start control") ||
+		strings.HasPrefix(norm, "start screen control") {
+		return Hint{Kind: string(IntentStartControl)}
+	}
+	// Generic launch, allowlisted or not ("open facebook app",
+	// partial "open face"): prepare-only, target capped to the
+	// first few words, articles and a trailing "app" stripped.
+	folded := foldAccents(norm)
+	for _, pre := range openPrefixes {
+		rest := ""
+		if strings.HasPrefix(norm, pre) {
+			rest = strings.TrimSpace(strings.TrimPrefix(norm, pre))
+		} else if strings.HasPrefix(folded, foldAccents(pre)) {
+			rest = strings.TrimSpace(strings.TrimPrefix(folded, foldAccents(pre)))
+		} else {
+			continue
+		}
+		// "open vs code and run the tests": allowlisted prefix wins.
+		for name, app := range AllowlistedApps {
+			if rest == name || strings.HasPrefix(rest, name+" ") ||
+				rest == foldAccents(name) ||
+				strings.HasPrefix(rest, foldAccents(name)+" ") {
+				return Hint{Kind: "launch", App: app, Target: app}
+			}
+		}
+		words := strings.Fields(rest)
+		for len(words) > 0 {
+			switch words[0] {
+			case "the", "le", "la", "les", "l'", "app", "application":
+				words = words[1:]
+			default:
+				goto trimmed
+			}
+		}
+	trimmed:
+		for i, w := range words {
+			if w == "and" || w == "et" || w == "then" {
+				words = words[:i]
+				break
+			}
+		}
+		for len(words) > 0 {
+			last := words[len(words)-1]
+			if last == "app" || last == "application" {
+				words = words[:len(words)-1]
+				continue
+			}
+			break
+		}
+		if len(words) > 3 {
+			words = words[:3]
+		}
+		target := strings.Join(words, " ")
+		if r := []rune(target); len(r) > 40 {
+			target = string(r[:40])
+		}
+		return Hint{Kind: "launch", Target: target}
+	}
+	return Hint{}
+}
+
 // FastPath reports whether a transcript is an obvious local
 // fast-path that executes on-device without Muse: stop control,
 // pause, or status — exact phrases only (EN/FR/AR), confidence

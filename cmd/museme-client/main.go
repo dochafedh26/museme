@@ -49,9 +49,12 @@
 //	               [-region x,y,w,h] [-if-changed <hash>] '<json actions>'
 //	               (one request: batch, then one verify screenshot)
 //	... input [-label "Clicking Install"] [-speed fast|natural] move|click|...
-//	... voice-list | voice-wait [seconds] [-after <seq>|latest] | voice-ack <id>
+//	... voice-list | voice-wait [seconds] [-after <seq>|latest] [-until final,cancelled] [-stream] | voice-ack <id>
 //	    voice-wait default arms at latest seq (no replay); -after 0 replays,
-//	    -after <seq> resumes a persisted listener cursor (see skill listener loop)
+//	    -after <seq> resumes a persisted listener cursor (see skill listener loop).
+//	    -until final,cancelled keeps one client/keep-alive loop through
+//	    speaking/partial; -stream emits each event batch as NDJSON and
+//	    flushes immediately (until deadline, or -until match if given).
 //	... voice-reply <id> <text...>   (free-form voice inbox, v1.2)
 //	... activity -state thinking -label 'Navigate'   (cursor capsule, in-session)
 //	... activity clear
@@ -937,9 +940,17 @@ func runPair(code string, configPath string, deviceName string) error {
 	return nil
 }
 
+type voiceWaitOptions struct {
+	seconds     int
+	after       int64
+	afterLatest bool
+	until       map[string]bool
+	stream      bool
+}
+
 // parseVoiceWaitArgs parses voice-wait arguments:
 //
-//	voice-wait [seconds] [-after <seq>|latest]
+//	voice-wait [seconds] [-after <seq>|latest] [-until final,cancelled] [-stream]
 //	voice-wait [seconds] [<seq>]            (positional cursor)
 //	voice-wait -after=<seq>|--after <seq> [seconds]
 //
@@ -948,20 +959,44 @@ func runPair(code string, configPath string, deviceName string) error {
 // the retained log. A persisted seq resumes exactly where the
 // last wait returned, so a listener loop can stay armed across
 // ack/reply without replaying or missing events in the gap.
-func parseVoiceWaitArgs(args []string) (seconds int, after int64, afterLatest bool, err error) {
-	seconds = 55
-	afterLatest = true
+// -until keeps this one client process (and its keep-alive HTTP
+// connection) looping through non-matching speaking/partial
+// batches instead of exiting and forcing a reconnect + TLS +
+// signing handshake per stage. -stream writes each event batch
+// as one NDJSON line, flushed immediately, for a persistent
+// listener; combined with -until it exits on the matching batch.
+func parseVoiceWaitArgs(args []string) (voiceWaitOptions, error) {
+	opts := voiceWaitOptions{seconds: 55, afterLatest: true}
 	seenSeconds := false
 	setAfter := func(v string) error {
 		if v == "latest" {
-			after, afterLatest = 0, true
+			opts.after, opts.afterLatest = 0, true
 			return nil
 		}
 		n, e := strconv.ParseInt(v, 10, 64)
 		if e != nil || n < 0 {
 			return fmt.Errorf("voice-wait -after must be a seq >= 0 or 'latest'")
 		}
-		after, afterLatest = n, false
+		opts.after, opts.afterLatest = n, false
+		return nil
+	}
+	setUntil := func(v string) error {
+		if strings.TrimSpace(v) == "" {
+			return fmt.Errorf("voice-wait -until needs event types (speaking,partial,final,cancelled)")
+		}
+		opts.until = map[string]bool{}
+		for _, t := range strings.Split(v, ",") {
+			t = strings.ToLower(strings.TrimSpace(t))
+			if t == "cancel" {
+				t = "cancelled"
+			}
+			switch t {
+			case "speaking", "partial", "final", "cancelled":
+				opts.until[t] = true
+			default:
+				return fmt.Errorf("voice-wait -until unknown event type %q (want speaking,partial,final,cancelled)", t)
+			}
+		}
 		return nil
 	}
 	for i := 0; i < len(args); i++ {
@@ -969,33 +1004,132 @@ func parseVoiceWaitArgs(args []string) (seconds int, after int64, afterLatest bo
 		switch {
 		case a == "-after" || a == "--after":
 			if i+1 >= len(args) {
-				return 0, 0, false, fmt.Errorf("voice-wait -after needs a seq or 'latest'")
+				return opts, fmt.Errorf("voice-wait -after needs a seq or 'latest'")
 			}
 			i++
 			if e := setAfter(args[i]); e != nil {
-				return 0, 0, false, e
+				return opts, e
 			}
 		case strings.HasPrefix(a, "-after=") || strings.HasPrefix(a, "--after="):
 			if e := setAfter(a[strings.Index(a, "=")+1:]); e != nil {
-				return 0, 0, false, e
+				return opts, e
 			}
+		case a == "-until" || a == "--until":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("voice-wait -until needs event types (e.g. final,cancelled)")
+			}
+			i++
+			if e := setUntil(args[i]); e != nil {
+				return opts, e
+			}
+		case strings.HasPrefix(a, "-until=") || strings.HasPrefix(a, "--until="):
+			if e := setUntil(a[strings.Index(a, "=")+1:]); e != nil {
+				return opts, e
+			}
+		case a == "-stream" || a == "--stream":
+			opts.stream = true
 		case a == "latest":
-			after, afterLatest = 0, true
+			opts.after, opts.afterLatest = 0, true
 		case strings.HasPrefix(a, "-"):
-			return 0, 0, false, fmt.Errorf("voice-wait: unknown flag %q (want [seconds] [-after <seq>|latest])", a)
+			return opts, fmt.Errorf("voice-wait: unknown flag %q (want [seconds] [-after <seq>|latest] [-until final,cancelled] [-stream])", a)
 		case !seenSeconds:
 			n, e := strconv.Atoi(a)
 			if e != nil || n < 1 || n > 3600 {
-				return 0, 0, false, fmt.Errorf("voice-wait seconds must be 1-3600")
+				return opts, fmt.Errorf("voice-wait seconds must be 1-3600")
 			}
-			seconds, seenSeconds = n, true
+			opts.seconds, seenSeconds = n, true
 		default: // positional cursor: voice-wait 600 14
 			if e := setAfter(a); e != nil {
-				return 0, 0, false, e
+				return opts, e
 			}
 		}
 	}
-	return seconds, after, afterLatest, nil
+	return opts, nil
+}
+
+func voiceWaitEventTypes(out map[string]any) []string {
+	ev, _ := out["events"].([]any)
+	types := make([]string, 0, len(ev))
+	for _, e := range ev {
+		if m, ok := e.(map[string]any); ok {
+			if t, ok := m["type"].(string); ok && t != "" {
+				types = append(types, t)
+			}
+		}
+	}
+	return types
+}
+
+func voiceWaitMatches(out map[string]any, until map[string]bool) bool {
+	if len(until) == 0 {
+		return len(voiceWaitEventTypes(out)) > 0
+	}
+	for _, t := range voiceWaitEventTypes(out) {
+		if until[t] {
+			return true
+		}
+	}
+	return false
+}
+
+// runVoiceWait is the long-poll loop on ONE client (keep-alive
+// connection reused across reconnects of the held request).
+// Non-stream: returns the first batch, or with -until the first
+// matching batch (speaking/partial are consumed internally, seq
+// cursor advanced, optionally logged to stderr). Stream: every
+// non-empty batch is one NDJSON line flushed immediately; exits
+// on -until match or deadline (final line is the timeout batch).
+func runVoiceWait(call func(after int64, wait int) (map[string]any, error),
+	opts voiceWaitOptions, after int64, w io.Writer, logw io.Writer) (map[string]any, error) {
+	deadline := time.Now().Add(time.Duration(opts.seconds) * time.Second)
+	enc := json.NewEncoder(w)
+	flush := func() {
+		if f, ok := w.(interface{ Flush() error }); ok {
+			_ = f.Flush()
+		}
+	}
+	for {
+		remain := int(time.Until(deadline).Seconds())
+		if remain < 1 {
+			out := map[string]any{"ok": true, "timeout": true, "events": []any{}, "seq": after}
+			if opts.stream {
+				_ = enc.Encode(out)
+				flush()
+			}
+			return out, nil
+		}
+		wait := remain
+		if wait > 55 {
+			wait = 55
+		}
+		out, err := call(after, wait)
+		if err != nil {
+			return out, err
+		}
+		if seq, ok := out["seq"].(float64); ok {
+			after = int64(seq)
+		}
+		if len(voiceWaitEventTypes(out)) == 0 {
+			continue // heartbeat/timeout batch: reconnect, same client
+		}
+		if opts.stream {
+			if err := enc.Encode(out); err != nil {
+				return out, err
+			}
+			flush()
+			if len(opts.until) > 0 && voiceWaitMatches(out, opts.until) {
+				return out, nil
+			}
+			continue
+		}
+		if voiceWaitMatches(out, opts.until) {
+			return out, nil
+		}
+		if logw != nil {
+			fmt.Fprintf(logw, "voice-wait: %s (seq %d), waiting for %v\n",
+				strings.Join(voiceWaitEventTypes(out), ","), after, opts.until)
+		}
+	}
 }
 
 func main() {
@@ -1428,12 +1562,13 @@ func main() {
 	case "voice-list":
 		out, err = c.call("GET", "/v1/voice/inbox", nil)
 	case "voice-wait":
-		seconds, after, afterLatest, perr := parseVoiceWaitArgs(args[1:])
+		opts, perr := parseVoiceWaitArgs(args[1:])
 		if perr != nil {
 			err = perr
 			break
 		}
-		if afterLatest {
+		after := opts.after
+		if opts.afterLatest {
 			// Arm at the agent's current seq so old events never
 			// replay (live bug: every re-arm returned seq 1..N and
 			// exited on the old final, listener could not stay
@@ -1456,37 +1591,27 @@ func main() {
 				after = int64(seq)
 			}
 		}
-		// Long-poll: held request returns instantly on speaking/
-		// partial/final. Reconnect with seq cursor until deadline.
-		// Output seq is the cursor to persist and pass back as
-		// -after on the next arm (no replay, no gap loss).
-		deadline := time.Now().Add(time.Duration(seconds) * time.Second)
-		for {
-			remain := int(time.Until(deadline).Seconds())
-			if remain < 1 {
-				out = map[string]any{"ok": true, "timeout": true, "events": []any{}, "seq": after}
-				break
+		// Long-poll on this one client: keep-alive connection is
+		// reused across held-request reconnects, and -until
+		// final,cancelled rides through speaking/partial without
+		// exiting (no respawn/re-handshake per stage). -stream
+		// emits NDJSON batches as they arrive. Output seq is the
+		// cursor to persist and pass back as -after on next arm.
+		call := func(after int64, wait int) (map[string]any, error) {
+			o, e := c.call("GET", fmt.Sprintf("/v1/voice/wait?after=%d&timeout=%d", after, wait), nil)
+			if e != nil && isHTTPStatus(e, 404) {
+				// Only an older agent without /wait may fall back
+				// to inbox. Auth/other errors must surface: silent
+				// fallback masked the rc2 signing bug.
+				return c.call("GET", "/v1/voice/inbox", nil)
 			}
-			wait := remain
-			if wait > 55 {
-				wait = 55
-			}
-			out, err = c.call("GET", fmt.Sprintf("/v1/voice/wait?after=%d&timeout=%d", after, wait), nil)
-			if err != nil {
-				// Only an older agent without /wait (404) may fall
-				// back to inbox. Auth/other errors must surface:
-				// silent fallback masked the rc2 signing bug.
-				if isHTTPStatus(err, 404) {
-					out, err = c.call("GET", "/v1/voice/inbox", nil)
-				}
-				break
-			}
-			if seq, ok := out["seq"].(float64); ok {
-				after = int64(seq)
-			}
-			if ev, _ := out["events"].([]any); len(ev) > 0 {
-				break
-			}
+			return o, e
+		}
+		if opts.stream {
+			out, err = runVoiceWait(call, opts, after, os.Stdout, os.Stderr)
+			out = nil // already streamed; don't re-print as one JSON
+		} else {
+			out, err = runVoiceWait(call, opts, after, io.Discard, os.Stderr)
 		}
 	case "voice-ack":
 		if len(args) < 2 {

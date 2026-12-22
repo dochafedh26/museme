@@ -1,31 +1,40 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
 
+// slashPath normalizes separators so path-shape assertions hold on
+// any host OS: filepath.Join uses the host separator, so building a
+// "windows" path on Linux (or a "linux" path on Windows) mixes
+// separators. The component sequence is what these tests pin down.
+func slashPath(p string) string { return strings.ReplaceAll(p, `\`, "/") }
+
 func TestDefaultClientConfigPath(t *testing.T) {
-	win := defaultClientConfigPath("windows", `C:\Users\alice\AppData\Roaming`, "", `C:\Users\alice`)
-	wantWin := filepath.Join(`C:\Users\alice\AppData\Roaming`, "MuseME", "client.json")
-	if win != wantWin {
-		t.Fatalf("windows default = %q want %q", win, wantWin)
+	win := slashPath(defaultClientConfigPath("windows", `C:\Users\alice\AppData\Roaming`, "", `C:\Users\alice`))
+	if want := "C:/Users/alice/AppData/Roaming/MuseME/client.json"; win != want {
+		t.Fatalf("windows default = %q want %q", win, want)
 	}
-	winFallback := defaultClientConfigPath("windows", "", "", `C:\Users\alice`)
-	if !strings.HasSuffix(winFallback, filepath.Join("AppData", "Roaming", "MuseME", "client.json")) {
-		t.Fatalf("windows fallback = %q", winFallback)
+	winFallback := slashPath(defaultClientConfigPath("windows", "", "", `C:\Users\alice`))
+	if want := "C:/Users/alice/AppData/Roaming/MuseME/client.json"; winFallback != want {
+		t.Fatalf("windows fallback = %q want %q", winFallback, want)
 	}
-	linux := defaultClientConfigPath("linux", "", "/home/alice/.config", "/home/alice")
+	linux := slashPath(defaultClientConfigPath("linux", "", "/home/alice/.config", "/home/alice"))
 	if linux != "/home/alice/.config/museme/client.json" {
 		t.Fatalf("linux default = %q", linux)
 	}
-	linuxFallback := defaultClientConfigPath("linux", "", "", "/home/alice")
+	linuxFallback := slashPath(defaultClientConfigPath("linux", "", "", "/home/alice"))
 	if linuxFallback != "/home/alice/.config/museme/client.json" {
 		t.Fatalf("linux fallback = %q", linuxFallback)
 	}
@@ -62,8 +71,13 @@ func TestClientConfigAndKeyRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("key file perm = %o, want 600", perm)
+	// Windows has no POSIX perm bits: Go reports 0666 there (chmod
+	// only toggles the read-only bit; ACLs govern access), so the
+	// 0600 assertion only applies off Windows.
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("key file perm = %o, want 600", perm)
+		}
 	}
 	loadedKey, err := loadKey(keyPath)
 	if err != nil || !loadedKey.Equal(priv) {
@@ -375,42 +389,148 @@ func (e errString) Error() string { return string(e) }
 
 func TestParseVoiceWaitArgs(t *testing.T) {
 	// Default: arm at latest, never replay old events.
-	sec, after, latest, err := parseVoiceWaitArgs(nil)
-	if err != nil || sec != 55 || after != 0 || !latest {
-		t.Fatalf("default = %d %d %v %v", sec, after, latest, err)
+	opts, err := parseVoiceWaitArgs(nil)
+	if err != nil || opts.seconds != 55 || opts.after != 0 || !opts.afterLatest || opts.stream || len(opts.until) != 0 {
+		t.Fatalf("default = %+v %v", opts, err)
 	}
 	for _, tc := range []struct {
 		args    []string
 		sec     int
 		after   int64
 		latest  bool
+		until   string // comma list, "" = none
+		stream  bool
 		wantErr bool
 	}{
-		{[]string{"600"}, 600, 0, true, false},
-		{[]string{"600", "14"}, 600, 14, false, false}, // positional cursor
-		{[]string{"600", "-after", "14"}, 600, 14, false, false},
-		{[]string{"-after", "14", "600"}, 600, 14, false, false},
-		{[]string{"--after=14"}, 55, 14, false, false},
-		{[]string{"-after=0"}, 55, 0, false, false}, // explicit replay
-		{[]string{"600", "-after", "latest"}, 600, 0, true, false},
-		{[]string{"latest"}, 55, 0, true, false},
-		{[]string{"0"}, 0, 0, false, true},
-		{[]string{"3601"}, 0, 0, false, true},
-		{[]string{"-after", "-1"}, 0, 0, false, true},
-		{[]string{"-after"}, 0, 0, false, true},
-		{[]string{"-bogus"}, 0, 0, false, true},
-		{[]string{"abc"}, 0, 0, false, true},
+		{[]string{"600"}, 600, 0, true, "", false, false},
+		{[]string{"600", "14"}, 600, 14, false, "", false, false}, // positional cursor
+		{[]string{"600", "-after", "14"}, 600, 14, false, "", false, false},
+		{[]string{"-after", "14", "600"}, 600, 14, false, "", false, false},
+		{[]string{"--after=14"}, 55, 14, false, "", false, false},
+		{[]string{"-after=0"}, 55, 0, false, "", false, false}, // explicit replay
+		{[]string{"600", "-after", "latest"}, 600, 0, true, "", false, false},
+		{[]string{"latest"}, 55, 0, true, "", false, false},
+		{[]string{"60", "-after", "7", "-until", "final,cancelled"}, 60, 7, false, "final,cancelled", false, false},
+		{[]string{"-until=final"}, 55, 0, true, "final", false, false},
+		{[]string{"--until", "speaking, partial"}, 55, 0, true, "speaking,partial", false, false},
+		{[]string{"600", "-stream"}, 600, 0, true, "", true, false},
+		{[]string{"600", "--stream", "-until", "final,cancel"}, 600, 0, true, "final,cancelled", true, false},
+		{[]string{"0"}, 0, 0, false, "", false, true},
+		{[]string{"3601"}, 0, 0, false, "", false, true},
+		{[]string{"-after", "-1"}, 0, 0, false, "", false, true},
+		{[]string{"-after"}, 0, 0, false, "", false, true},
+		{[]string{"-until"}, 0, 0, false, "", false, true},
+		{[]string{"-until", "bogus"}, 0, 0, false, "", false, true},
+		{[]string{"-until="}, 0, 0, false, "", false, true},
+		{[]string{"-bogus"}, 0, 0, false, "", false, true},
+		{[]string{"abc"}, 0, 0, false, "", false, true},
 	} {
-		sec, after, latest, err := parseVoiceWaitArgs(tc.args)
+		opts, err := parseVoiceWaitArgs(tc.args)
 		if tc.wantErr {
 			if err == nil {
 				t.Errorf("parseVoiceWaitArgs(%v) accepted", tc.args)
 			}
 			continue
 		}
-		if err != nil || sec != tc.sec || after != tc.after || latest != tc.latest {
-			t.Errorf("parseVoiceWaitArgs(%v) = %d %d %v %v, want %d %d %v",
-				tc.args, sec, after, latest, err, tc.sec, tc.after, tc.latest)
+		if err != nil || opts.seconds != tc.sec || opts.after != tc.after || opts.afterLatest != tc.latest || opts.stream != tc.stream {
+			t.Errorf("parseVoiceWaitArgs(%v) = %+v %v, want sec=%d after=%d latest=%v stream=%v",
+				tc.args, opts, err, tc.sec, tc.after, tc.latest, tc.stream)
+			continue
 		}
+		for _, u := range strings.Split(tc.until, ",") {
+			if u != "" && !opts.until[u] {
+				t.Errorf("parseVoiceWaitArgs(%v) until missing %q: %v", tc.args, u, opts.until)
+			}
+		}
+		if tc.until == "" && len(opts.until) != 0 {
+			t.Errorf("parseVoiceWaitArgs(%v) until=%v, want none", tc.args, opts.until)
+		}
+	}
+}
+
+func voiceBatch(seq float64, types ...string) map[string]any {
+	ev := []any{}
+	for _, t := range types {
+		ev = append(ev, map[string]any{"type": t})
+	}
+	return map[string]any{"ok": true, "seq": seq, "events": ev}
+}
+
+// -until rides through speaking/partial on the same loop (one
+// client, keep-alive) and returns only the final batch, with the
+// cursor advanced past every consumed batch.
+func TestRunVoiceWaitUntilFinal(t *testing.T) {
+	batches := []map[string]any{
+		voiceBatch(1, "speaking"), voiceBatch(2, "partial"),
+		voiceBatch(2), // heartbeat, no events
+		voiceBatch(3, "final"),
+	}
+	calls := 0
+	var afters []int64
+	call := func(after int64, wait int) (map[string]any, error) {
+		afters = append(afters, after)
+		b := batches[calls]
+		calls++
+		return b, nil
+	}
+	opts, _ := parseVoiceWaitArgs([]string{"60", "-after", "0", "-until", "final,cancelled"})
+	out, err := runVoiceWait(call, opts, 0, io.Discard, io.Discard)
+	if err != nil || calls != 4 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+	if got := voiceWaitEventTypes(out); len(got) != 1 || got[0] != "final" {
+		t.Fatalf("out types=%v", got)
+	}
+	if fmt.Sprint(afters) != "[0 1 2 2]" {
+		t.Fatalf("cursor afters=%v, want [0 1 2 2]", afters)
+	}
+}
+
+// Without -until the first event batch returns (legacy wake).
+func TestRunVoiceWaitFirstBatch(t *testing.T) {
+	call := func(after int64, wait int) (map[string]any, error) {
+		return voiceBatch(5, "speaking"), nil
+	}
+	opts, _ := parseVoiceWaitArgs([]string{"60", "-after", "4"})
+	out, err := runVoiceWait(call, opts, 4, io.Discard, io.Discard)
+	if err != nil || voiceWaitEventTypes(out)[0] != "speaking" {
+		t.Fatalf("out=%v err=%v", out, err)
+	}
+}
+
+// -stream emits one NDJSON line per batch, flushed, and exits on
+// the -until match without consuming further batches.
+func TestRunVoiceWaitStreamNDJSON(t *testing.T) {
+	batches := []map[string]any{
+		voiceBatch(1, "speaking"), voiceBatch(2, "partial"),
+		voiceBatch(3, "cancelled"), voiceBatch(4, "final"),
+	}
+	calls := 0
+	call := func(after int64, wait int) (map[string]any, error) {
+		b := batches[calls]
+		calls++
+		return b, nil
+	}
+	var buf bytes.Buffer
+	opts, _ := parseVoiceWaitArgs([]string{"60", "-after", "0", "-stream", "-until", "final,cancelled"})
+	out, err := runVoiceWait(call, opts, 0, &buf, io.Discard)
+	if err != nil || calls != 3 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+	if voiceWaitEventTypes(out)[0] != "cancelled" {
+		t.Fatalf("out=%v", out)
+	}
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("ndjson lines=%d: %q", len(lines), buf.String())
+	}
+	for i, line := range lines {
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) != nil {
+			t.Fatalf("line %d not JSON: %q", i, line)
+		}
+	}
+	if !strings.Contains(lines[0], `"speaking"`) || !strings.Contains(lines[2], `"cancelled"`) {
+		t.Fatalf("ndjson content: %q", buf.String())
 	}
 }

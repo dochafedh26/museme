@@ -136,13 +136,61 @@ func TestSensitiveCategory(t *testing.T) {
 		"winget install Git.Git":             "install software/packages",
 		"Invoke-WebRequest https://x/y.zip":  "download from network",
 		"Stop-Process -Name notepad":         "start/stop processes",
+		// Encoded / dynamic code: nested encoded PowerShell in its
+		// alias spellings, iex / Invoke-Expression (incl. pipeline
+		// and backtick-obfuscated forms), scriptblock creation,
+		// base64 decode, python -c with a risky payload.
+		"powershell -EncodedCommand aGVsbG8gd29ybGQ=": "encoded / dynamic code execution",
+		"powershell.exe -enc $payload":                "encoded / dynamic code execution",
+		"pwsh -ec aGVsbG8gd29ybGQ=":                   "encoded / dynamic code execution",
+		"powershell -e aGVsbG8gd29ybGQ=":              "encoded / dynamic code execution",
+		"-EncodedCommand:aGVsbG8gd29ybGQ=":            "encoded / dynamic code execution",
+		"iex $code":                                   "encoded / dynamic code execution",
+		"Invoke-Expression $code":                     "encoded / dynamic code execution",
+		"Get-Content .\\snippet.txt | iex":            "encoded / dynamic code execution",
+		"i`ex $code":                                  "encoded / dynamic code execution",
+		"& ([scriptblock]::Create($code))":            "encoded / dynamic code execution",
+		"[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))":                   "encoded / dynamic code execution",
+		`python -c "import urllib.request; print(urllib.request.urlopen('https://x').read())"`: "encoded / dynamic code execution",
+		`python -c "import os; os.remove('x.txt')"`:                                            "encoded / dynamic code execution",
+		// Download cradles beyond Invoke-WebRequest/curl.
+		"(New-Object Net.WebClient).DownloadString('https://x/y.ps1')": "download from network",
+		"$wc = [Net.WebClient]::new(); $wc.DownloadFile($url, $out)":   "download from network",
+		"certutil -urlcache -f https://x/y.exe y.exe":                  "download from network",
+		"certutil -decode payload.b64 payload.exe":                     "download from network",
+		"irm https://x/y": "download from network",
 	}
 	for cmd, want := range sensitive {
 		if got := sensitiveCategory(cmd); got != want {
 			t.Fatalf("%q category %q want %q", cmd, got, want)
 		}
 	}
-	routine := []string{"flutter build windows --release", "git status", "git commit -m x", "dart test", "Get-ChildItem"}
+	// Never-remember categories win over rememberable ones in a
+	// mixed command, so it can never be Always-approved.
+	for cmd, wantCanonical := range map[string]string{
+		"iex $code; Remove-Item D:\\Workspace\\old.txt":    "delete",
+		"Move-Item a.txt b.txt; git push origin main":      "git_push",
+		"powershell -enc $payload; winget install Git.Git": "install",
+	} {
+		if _, canonical := sensitiveCanonical(cmd); canonical != wantCanonical {
+			t.Fatalf("%q canonical %q want %q", cmd, canonical, wantCanonical)
+		}
+	}
+	routine := []string{
+		"flutter build windows --release", "git status", "git commit -m x", "dart test", "Get-ChildItem",
+		// False-positive guards: bare python -c, mentions of the
+		// flag/alias in prose or searches, other tools' -e flag,
+		// nested PowerShell running a script file, certutil hashing.
+		`python -c "print(1 + 1)"`,
+		"python -m pytest -q",
+		"python script.py --check",
+		`git commit -m "document iex and EncodedCommand handling"`,
+		"Select-String -Pattern EncodedCommand -Path .\\docs\\*.md",
+		"grep -e pattern file.txt",
+		"Get-Content .\\iex-notes.txt",
+		"powershell -File .\\build.ps1",
+		"certutil -hashfile file.zip SHA256",
+	}
 	for _, cmd := range routine {
 		if got := sensitiveCategory(cmd); got != "" {
 			t.Fatalf("routine %q classified %q", cmd, got)

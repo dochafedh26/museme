@@ -7,6 +7,8 @@ package main
 // stdlib only. Pages:
 //
 //	install:   Welcome -> Checks -> Shared folder -> Installing -> Done
+//	           (Done shows a copy-paste prompt for Muse: install
+//	           skill/client, check Tailscale, then pair from tray)
 //	uninstall: Confirm -> Removing -> Done
 //	any failure lands on an Error page with the log path and Retry.
 
@@ -19,6 +21,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"museme/internal/tailscale"
@@ -72,6 +75,16 @@ var (
 	procBitBlt             = gdi32.NewProc("BitBlt")
 	procDeleteDC           = gdi32.NewProc("DeleteDC")
 
+	procOpenClipboard    = user32.NewProc("OpenClipboard")
+	procEmptyClipboard   = user32.NewProc("EmptyClipboard")
+	procSetClipboardData = user32.NewProc("SetClipboardData")
+	procCloseClipboard   = user32.NewProc("CloseClipboard")
+	procGlobalAlloc      = kernel32.NewProc("GlobalAlloc")
+	procGlobalLock       = kernel32.NewProc("GlobalLock")
+	procGlobalUnlock     = kernel32.NewProc("GlobalUnlock")
+	procGlobalFree       = kernel32.NewProc("GlobalFree")
+	procRtlMoveMemory    = kernel32.NewProc("RtlMoveMemory")
+
 	procSHBrowseForFolderW   = shell32.NewProc("SHBrowseForFolderW")
 	procSHGetPathFromIDListW = shell32.NewProc("SHGetPathFromIDListW")
 	procCoTaskMemFree        = ole32.NewProc("CoTaskMemFree")
@@ -98,6 +111,15 @@ const (
 	wsBorder       = 0x00800000
 	wsExAppWindow  = 0x00040000
 	esAutoHScroll  = 0x0080
+	esMultiline    = 0x0004
+	esAutoVScroll  = 0x0040
+	esReadOnly     = 0x0800
+	wsTabStop      = 0x00010000
+	wsVScroll      = 0x00200000
+	emSetSel       = 0x00B1
+	emSetMargins   = 0x00D3
+	cfUnicodeText  = 13
+	gmemMoveable   = 0x0002
 	swShow         = 5
 	swHide         = 0
 	dtLeft         = 0x0000
@@ -174,16 +196,22 @@ type button struct {
 }
 
 type wizard struct {
-	opts    Options
-	paths   Paths
-	hwnd    uintptr
-	edit    uintptr
-	scale   float64
-	winW    int
-	winH    int
-	page    page
-	hover   string
-	pressed string
+	opts  Options
+	paths Paths
+	hwnd  uintptr
+	edit  uintptr // shared-folder path (folder page)
+	// Done-page onboarding prompt: selectable read-only text plus a
+	// Copy button (Win32 clipboard), so the user can paste the
+	// prompt into their Muse even if the clipboard is busy.
+	promptEdit uintptr
+	promptText string // text currently in promptEdit (avoid resets)
+	copyState  string // "" | copied | failed
+	scale      float64
+	winW       int
+	winH       int
+	page       page
+	hover      string
+	pressed    string
 
 	checks     []Check
 	checksBusy bool
@@ -309,6 +337,20 @@ func runWizard(opts Options) int {
 	w.edit = edit
 	if edit != 0 {
 		procSendMessageW.Call(edit, wmSetFont, w.font(15, 400, "Segoe UI"), 1)
+	}
+
+	// Onboarding prompt edit (shown only on the Done page).
+	promptEdit, _, _ := procCreateWindowExW.Call(0,
+		uintptr(unsafe.Pointer(wstr("EDIT"))),
+		uintptr(unsafe.Pointer(wstr(""))),
+		wsChild|wsBorder|wsTabStop|wsVScroll|esMultiline|esAutoVScroll|esReadOnly,
+		0, 0, 100, 100, h, 0, hInstance, 0)
+	w.promptEdit = promptEdit
+	if promptEdit != 0 {
+		procSendMessageW.Call(promptEdit, wmSetFont, w.font(13, 400, "Segoe UI"), 1)
+		// EC_LEFTMARGIN|EC_RIGHTMARGIN, margins in low/high words.
+		margin := uintptr(w.s(10)) | uintptr(w.s(10))<<16
+		procSendMessageW.Call(promptEdit, emSetMargins, 0x0001|0x0002, margin)
 	}
 
 	procShowWindow.Call(h, swShow)
@@ -456,17 +498,99 @@ func mouseXY(lParam uintptr) (int, int) {
 	return int(int16(lParam & 0xffff)), int(int16((lParam >> 16) & 0xffff))
 }
 
+// syncEdit positions/shows the child EDIT controls for the current
+// page: the shared-folder path on the folder page, the selectable
+// onboarding prompt on the Done page, neither elsewhere.
 func (w *wizard) syncEdit() {
-	if w.edit == 0 {
-		return
+	if w.edit != 0 {
+		if w.page == pageFolder {
+			x, y, width, height := w.s(48), w.s(252), w.winW-w.s(96)-w.s(132), w.s(40)
+			procSetWindowPos.Call(w.edit, 0, uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0x0004|0x0040)
+			procShowWindow.Call(w.edit, swShow)
+		} else {
+			procShowWindow.Call(w.edit, swHide)
+		}
 	}
-	if w.page == pageFolder {
-		x, y, width, height := w.s(48), w.s(252), w.winW-w.s(96)-w.s(132), w.s(40)
-		procSetWindowPos.Call(w.edit, 0, uintptr(x), uintptr(y), uintptr(width), uintptr(height), 0x0004|0x0040)
-		procShowWindow.Call(w.edit, swShow)
-	} else {
-		procShowWindow.Call(w.edit, swHide)
+	if w.promptEdit != 0 {
+		if w.page == pageDone {
+			// Multiline EDIT wants CRLF line breaks.
+			text := strings.ReplaceAll(w.donePrompt(), "\n", "\r\n")
+			if text != w.promptText {
+				w.promptText = text
+				procSetWindowTextW.Call(w.promptEdit, uintptr(unsafe.Pointer(wstr(text))))
+			}
+			r := w.promptRect()
+			procSetWindowPos.Call(w.promptEdit, 0, uintptr(r.left), uintptr(r.top),
+				uintptr(r.w()), uintptr(r.h()), 0x0004|0x0040)
+			procShowWindow.Call(w.promptEdit, swShow)
+		} else {
+			procShowWindow.Call(w.promptEdit, swHide)
+		}
 	}
+}
+
+// donePrompt is the onboarding prompt for the finished install.
+func (w *wizard) donePrompt() string {
+	if w.installRes != nil {
+		return MuseOnboardingPrompt(w.installRes.Workspace, w.installRes.Paired)
+	}
+	return MuseOnboardingPrompt(w.paths.Workspace, false)
+}
+
+// promptRect is the Done-page prompt box. It shrinks a little when
+// install warnings need a line in the details box below it.
+func (w *wizard) promptRect() rect {
+	bottom := w.s(448)
+	if w.installRes != nil && len(w.installRes.Warnings) > 0 {
+		bottom = w.s(424)
+	}
+	return rect{int32(w.s(48)), int32(w.s(232)), int32(w.winW - w.s(48)), int32(bottom)}
+}
+
+// copyPromptToClipboard puts text on the Windows clipboard as
+// CF_UNICODETEXT (same proven route as the tray pairing card).
+// Returns false if the clipboard stayed busy; the caller then
+// selects the prompt text so Ctrl+C still works.
+func (w *wizard) copyPromptToClipboard(text string) bool {
+	encoded, err := syscall.UTF16FromString(text)
+	if err != nil || len(encoded) == 0 {
+		return false
+	}
+	size := uintptr(len(encoded) * 2)
+	mem, _, _ := procGlobalAlloc.Call(gmemMoveable, size)
+	if mem == 0 {
+		return false
+	}
+	ptr, _, _ := procGlobalLock.Call(mem)
+	if ptr == 0 {
+		procGlobalFree.Call(mem)
+		return false
+	}
+	procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&encoded[0])), size)
+	procGlobalUnlock.Call(mem)
+	opened := false
+	for attempt := 0; attempt < 10; attempt++ {
+		if r, _, _ := procOpenClipboard.Call(w.hwnd); r != 0 {
+			opened = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !opened {
+		procGlobalFree.Call(mem)
+		return false
+	}
+	defer procCloseClipboard.Call()
+	if r, _, _ := procEmptyClipboard.Call(); r == 0 {
+		procGlobalFree.Call(mem)
+		return false
+	}
+	if r, _, _ := procSetClipboardData.Call(cfUnicodeText, mem); r == 0 {
+		procGlobalFree.Call(mem)
+		return false
+	}
+	// Ownership of mem passed to the clipboard; do not free.
+	return true
 }
 
 func (w *wizard) editText() string {
@@ -537,7 +661,16 @@ func (w *wizard) buttons() []button {
 			label = "Cancelling…"
 		}
 		return []button{mk("cancel-work", label, right-secondaryW, secondaryW, false, false, !w.cancel.Load())}
-	case pageDone, pageUninstalled:
+	case pageDone:
+		paired := w.installRes != nil && w.installRes.Paired
+		copied := w.copyState == "copied"
+		// Copy is the main next action until it succeeds; then
+		// Finish takes over as primary (Enter follows suit).
+		return []button{closeBtn,
+			mk("copy-prompt", CopyPromptButtonLabel(paired, w.copyState),
+				w.s(48), w.s(300), !copied, false, true),
+			mk("finish", "Finish", right-primaryW, primaryW, copied, false, true)}
+	case pageUninstalled:
 		return []button{closeBtn, mk("finish", "Finish", right-primaryW, primaryW, true, false, true)}
 	case pageError:
 		return []button{closeBtn,
@@ -631,6 +764,17 @@ func (w *wizard) onButton(id string) {
 			return
 		}
 		procDestroyWindow.Call(w.hwnd)
+	case "copy-prompt":
+		if w.copyPromptToClipboard(w.donePrompt()) {
+			w.copyState = "copied"
+		} else {
+			w.copyState = "failed"
+			// Fallback: select the prompt so Ctrl+C copies it.
+			if w.promptEdit != 0 {
+				procSetFocus.Call(w.promptEdit)
+				procSendMessageW.Call(w.promptEdit, emSetSel, 0, ^uintptr(0))
+			}
+		}
 	case "cancel-work":
 		w.cancel.Store(true)
 	case "ts-cancel":
@@ -828,6 +972,8 @@ func (w *wizard) startInstall() {
 				w.page = pageError
 			} else {
 				w.installRes = res
+				w.copyState = ""
+				w.promptText = ""
 				w.page = pageDone
 			}
 		}, wmAppDone)
@@ -1232,39 +1378,42 @@ func (w *wizard) paintSteps(c canvas) {
 func (w *wizard) paintDone(c canvas) {
 	y := w.s(104)
 	c.text("✓  MuseME is installed", w.s(48), y, w.winW-w.s(96), w.s(34), 19, 600, colGreen, dtSingleLine)
-	y += w.s(50)
 	res := w.installRes
-	if res != nil && res.Paired {
-		y = w.bodyText(c, "Your existing pairing was kept — your Muse can connect right away. The tray icon (near the clock) shows status and lets you pause the agent.", y, colMuted)
-	} else {
-		c.text("Last step: pair your Muse", w.s(48), y, w.winW-w.s(96), w.s(28), 16, 600, colText, dtSingleLine)
-		y += w.s(36)
-		steps := []string{
-			"Click the MuseME tray icon near the clock (check the ^ overflow if you don't see it).",
-			"Choose “Pair a Muse” — a pairing code appears, valid for " + PairingHintWindow + ".",
-			"Paste the code to your Muse. It connects over Tailscale and confirms the pairing here.",
-		}
-		for i, s := range steps {
-			c.text(fmt.Sprintf("%d.", i+1), w.s(52), y, w.s(28), w.s(48), 15, 600, colAccent, dtSingleLine)
-			c.text(s, w.s(88), y, w.winW-w.s(136), w.s(48), 15, 400, colText, dtWordBreak)
-			y += w.s(52)
-		}
+	paired := res != nil && res.Paired
+	heading, body := DoneScreenText(paired)
+	c.text(heading, w.s(48), w.s(150), w.winW-w.s(96), w.s(28), 16, 600, colText, dtSingleLine|dtEndEllipsis)
+	c.text(body, w.s(48), w.s(182), w.winW-w.s(96), w.s(44), 14, 400, colMuted, dtWordBreak)
+
+	// The prompt itself is the selectable read-only EDIT positioned
+	// by syncEdit over promptRect; the Copy button is in the footer.
+	// Paint a panel behind it so any gap reads as one box.
+	pr := w.promptRect()
+	c.round(rect{pr.left - int32(w.s(1)), pr.top - int32(w.s(1)),
+		pr.right + int32(w.s(1)), pr.bottom + int32(w.s(1))}, w.s(10), colCode, colBorder)
+
+	if res == nil {
+		return
 	}
-	y += w.s(8)
-	if res != nil {
-		lines := []string{
-			"Shared folder:  " + res.Workspace,
-			"Agent address:  https://" + res.Addr + "  (Tailscale only)",
-			"Certificate:  " + ShortFingerprint(res.Fingerprint) + "…",
-			"Approvals ON  •  Screen control OFF  •  Watchdog ON",
+	lines := []string{
+		"Shared folder:  " + res.Workspace,
+		"Agent address:  https://" + res.Addr + "  (Tailscale only)  •  Certificate:  " +
+			ShortFingerprint(res.Fingerprint) + "…",
+		"Approvals ON  •  Screen control OFF  •  Watchdog ON",
+	}
+	if len(res.Warnings) > 0 {
+		lines = append(lines, fmt.Sprintf("⚠ Finished with %d warning(s) — see setup.log in the agent folder.", len(res.Warnings)))
+	}
+	boxY := int(pr.bottom) + w.s(14)
+	boxH := w.s(float64(24 + len(lines)*24))
+	c.round(rect{int32(w.s(48)), int32(boxY), int32(w.winW - w.s(48)), int32(boxY + boxH)}, w.s(10), colCode, colBorder)
+	ly := boxY + w.s(12)
+	for i, l := range lines {
+		col := colMuted
+		if i == len(lines)-1 && len(res.Warnings) > 0 {
+			col = colAmber
 		}
-		boxH := w.s(float64(28 + len(lines)*24))
-		c.round(rect{int32(w.s(48)), int32(y), int32(w.winW - w.s(48)), int32(y + boxH)}, w.s(10), colCode, colBorder)
-		ly := y + w.s(14)
-		for _, l := range lines {
-			c.text(l, w.s(68), ly, w.winW-w.s(136), w.s(24), 13.5, 400, colMuted, dtSingleLine|dtEndEllipsis)
-			ly += w.s(24)
-		}
+		c.text(l, w.s(68), ly, w.winW-w.s(136), w.s(24), 13.5, 400, col, dtSingleLine|dtEndEllipsis)
+		ly += w.s(24)
 	}
 }
 

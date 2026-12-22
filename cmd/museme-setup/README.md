@@ -49,8 +49,16 @@ agent and tray into `MuseME-Setup-<version>.exe`.
 10. Starts both tasks; health-checks `https://<tailnet>:8765/healthz`
     with certificate-fingerprint pinning (version mismatch = warning).
 
-Final screen: pairing is tray-initiated — tray icon → **Pair a Muse**
-→ paste the 10-minute code to your Muse.
+Final screen: a copy-paste onboarding prompt for Muse (selectable
+read-only text + **Copy prompt for Muse** button via the Win32
+clipboard; if the clipboard is busy the text is selected for Ctrl+C).
+The prompt tells Muse to install/update the skill and `museme-client`
+(matching version, SHA256SUMS-verified), check its VM is on the same
+tailnet, then ask for a fresh pairing code. Pairing itself stays
+tray-initiated — tray icon → **Pair a Muse** → paste the 10-minute
+code to your Muse; no code is baked into the prompt. On upgrade with
+an existing pairing the prompt instead asks Muse to update and run
+`status` first.
 
 Every step is logged to `C:\ProgramData\MuseME\setup.log`. A failed
 step stops the install with the cause, the log path, and the undo path
@@ -100,7 +108,8 @@ pipeline makes self-elevation a no-op.
 ## Layout
 
 - `helpers.go` — pure, unit-tested logic (passwords, configs, SDDL,
-  secedit editing, workspace validation, versions, task/firewall defs).
+  secedit editing, workspace validation, versions, task/firewall defs,
+  final-screen onboarding prompt/done-screen text).
 - `assets.go` + `assets/` — `go:embed all:assets` payload; compiles
   without exes (placeholder build refuses to install, clearly).
 - `win32_windows.go` — elevation, SIDs, ACLs, NetUser*, COM IDispatch.

@@ -6,11 +6,13 @@ import (
 	"archive/zip"
 	"fmt"
 	"io"
+	"museme/internal/voice"
 	"museme/internal/voicert"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -98,18 +100,129 @@ func deleteWhisper() {
 	balloon("Muse", "Whisper sidecar + model deleted.")
 }
 
+// Voice session state (v1.2.2 latency): one session_id per
+// utterance plus the local timestamps the agent stamps onto the
+// event/inbox item/status. speaking_at is captured before the
+// start POST (that event is Muse's prewarm wake), partial_at at
+// the first partial, final_at when the transcript is ready and
+// heard_ack_at when the instant "Muse heard you" balloon shows —
+// all before the final POST, so the perceived ack never waits on
+// network or brain. The final POST is the single enqueue; the
+// agent dedupes by session_id, so retrying it (or the fallback
+// inbox post) with the same id can never double-enqueue.
+var voiceSessionMu sync.Mutex
 var voiceSessionID string
+var voiceSpeakingAt, voicePartialAt, voiceFinalAt, voiceHeardAckAt time.Time
 
-func voiceSessionEvent(kind, transcript string) {
-	if voiceSessionID == "" {
-		voiceSessionID = fmt.Sprintf("%d", time.Now().UnixNano())
+type voiceSessionOpts struct {
+	confidence *float64
+	fastPath   bool
+	finalAt    time.Time
+	heardAckAt time.Time
+}
+
+func currentVoiceSessionID() string {
+	voiceSessionMu.Lock()
+	defer voiceSessionMu.Unlock()
+	return voiceSessionID
+}
+
+// clearVoiceSession ends the session if id is still current
+// (terminal: final delivered, fallback attempted, or cancelled).
+func clearVoiceSession(id string) {
+	voiceSessionMu.Lock()
+	defer voiceSessionMu.Unlock()
+	if voiceSessionID == id {
+		voiceSessionID = ""
+		voiceSpeakingAt, voicePartialAt = time.Time{}, time.Time{}
+		voiceFinalAt, voiceHeardAckAt = time.Time{}, time.Time{}
 	}
+}
+
+func voiceSessionEvent(kind, transcript string) (map[string]any, error) {
+	return voiceSessionEventOpts(kind, transcript, voiceSessionOpts{})
+}
+
+// voiceSessionFinal posts the final transcript (the single
+// enqueue for free-form speech; fastPath finals never enqueue).
+func voiceSessionFinal(transcript string, confidence float64, fastPath bool, finalAt, heardAckAt time.Time) (map[string]any, error) {
+	return voiceSessionEventOpts("final", transcript, voiceSessionOpts{
+		confidence: &confidence, fastPath: fastPath,
+		finalAt: finalAt, heardAckAt: heardAckAt,
+	})
+}
+
+func voiceSessionEventOpts(kind, transcript string, opts voiceSessionOpts) (map[string]any, error) {
+	now := time.Now().UTC()
+	voiceSessionMu.Lock()
+	if kind == "start" || voiceSessionID == "" {
+		// A fresh press is a fresh utterance, even if a previous
+		// final POST failed and left its session behind.
+		voiceSessionID = fmt.Sprintf("%d", now.UnixNano())
+		voiceSpeakingAt, voicePartialAt = now, time.Time{}
+		voiceFinalAt, voiceHeardAckAt = time.Time{}, time.Time{}
+	}
+	if kind == "partial" && voicePartialAt.IsZero() {
+		voicePartialAt = now
+	}
+	if !opts.finalAt.IsZero() {
+		voiceFinalAt = opts.finalAt.UTC()
+	}
+	if !opts.heardAckAt.IsZero() {
+		voiceHeardAckAt = opts.heardAckAt.UTC()
+	}
+	if kind == "final" && voiceFinalAt.IsZero() {
+		voiceFinalAt = now
+	}
+	sessionID := voiceSessionID
+	speakingAt, partialAt := voiceSpeakingAt, voicePartialAt
+	finalAt, heardAckAt := voiceFinalAt, voiceHeardAckAt
+	voiceSessionMu.Unlock()
+
 	lang := cfg.VoiceLanguage
 	if lang == "" {
 		lang = "auto"
 	}
-	_, _ = apiCall("POST", "/v1/voice/session/"+kind, map[string]any{"session_id": voiceSessionID, "transcript": transcript, "language": lang, "source": "windows-tray"})
-	if kind == "final" || kind == "cancel" {
-		voiceSessionID = ""
+	payload := map[string]any{
+		"session_id": sessionID, "transcript": transcript,
+		"language": lang, "source": "windows-tray",
 	}
+	if kind == "start" {
+		payload["prewarm"] = true
+	}
+	if !speakingAt.IsZero() {
+		payload["speaking_at"] = speakingAt
+	}
+	if !partialAt.IsZero() {
+		payload["partial_at"] = partialAt
+	}
+	if kind == "final" && !finalAt.IsZero() {
+		payload["final_at"] = finalAt
+	}
+	if kind == "final" && !heardAckAt.IsZero() {
+		payload["heard_ack_at"] = heardAckAt
+	}
+	if opts.confidence != nil {
+		payload["confidence"] = *opts.confidence
+	}
+	if opts.fastPath {
+		payload["fast_path"] = true
+	}
+	// Prepare-only intent hint from partial/final (agent also
+	// classifies; metadata only, never executed here).
+	if (kind == "partial" || kind == "final") && transcript != "" {
+		if hint := voice.IntentHint(transcript); hint.Kind != "" {
+			payload["intent_hint"] = hint.Kind
+			payload["intent_app"] = hint.App
+			payload["intent_target"] = hint.Target
+		}
+	}
+	resp, err := apiCall("POST", "/v1/voice/session/"+kind, payload)
+	if err == nil && (kind == "final" || kind == "cancel") {
+		clearVoiceSession(sessionID)
+	}
+	// On error the session is kept so the caller can retry the
+	// final / fallback inbox post with the SAME session_id; the
+	// agent dedupes, so a lost response cannot double-enqueue.
+	return resp, err
 }

@@ -4,6 +4,92 @@ All notable changes to MuseME are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.2.3] — 2026-12-22
+Realtime voice latency, round 2 (Antigravity plan): remove every
+reconnect/polling delay MuseME controls; the first cold brain
+wake remains Muse-side and is stated, not hidden.
+
+- **Client `voice-wait -until final,cancelled`:** one client
+  process / keep-alive connection loops through speaking/partial
+  batches internally (stderr log, seq cursor advanced) and
+  returns only the matching terminal batch — no respawn, proxy
+  re-dial, TLS or signing handshake per stage.
+- **Client `voice-wait -stream`:** each event batch as one NDJSON
+  line on stdout, flushed immediately, for persistent listeners;
+  with `-until` it exits on the matching batch, else at deadline
+  (final line = timeout batch).
+- **Two-stage listener + 30 s keep-warm (skill/docs):** sleeping
+  background `voice-wait 600` wakes on `speaking`; pre-warmed
+  foreground `voice-wait 60 -until final,cancelled` catches the
+  final; after `voice-reply` Muse holds foreground
+  `voice-wait 30` so follow-ups skip brain cold-start (~1–3 s),
+  then re-arms the sleeping listener. First turn after sleep
+  still pays Muse wake, overlapped with speech.
+- **Windows tray:** releasing push-to-talk (and cancel/fail)
+  cancels any in-flight partial `whisper-cli.exe` so it never
+  competes with the final transcription; partial snapshots
+  every 1.8 s (was 3 s, Android ~1.6 s); voice-reply polling
+  every 500 ms while a request is pending/working (was ~2 s),
+  idle cadence unchanged.
+- Android unchanged (v0.4.4 alpha); `whisper-server` not adopted
+  yet — measure before adding a resident model process.
+
+## [1.2.2 / Android v0.4.4 alpha] — 2026-12-22
+Voice-latency release: same free-form voice, same consent gates,
+less dead air between speaking and Muse acting.
+
+- **Wake on speaking (prewarm):** the speaking alert — sent at
+  push-to-talk press, before any transcript exists — is what
+  wakes Muse via the sleeping `voice-wait` long-poll listener,
+  not the final transcript. Muse prewarms (context/skill,
+  device status, re-armed listener) while the user is still
+  talking, so brain-wake time overlaps speech instead of
+  starting after it.
+- **Partial intent prepare, final execute:** partial transcripts
+  may be used to prepare the likely intent (resolve the target
+  device/app, check status, stage arguments) but cause **no
+  side effects** — no launch, no consent card, no reply claiming
+  anything is done. Partials can revise or be cancelled; only
+  the final transcript is authoritative and executed.
+- **Instant local ack:** the device acknowledges immediately and
+  locally (listening/sent state) without waiting for Muse to
+  wake. This ack is not Muse working, not consent, and not
+  execution; Muse still acks the final (`voice-ack`) before
+  acting and replies when done.
+- **Session dedupe:** one push-to-talk session executes once.
+  Duplicate speaking/partial/final events, retries, listener
+  re-arms and the inbox fallback for the same session are
+  deduped by session/inbox identity — a replayed final never
+  re-runs the action.
+- **Latency timestamps:** each stage (speaking, first partial,
+  final, Muse ack, action/reply) is timestamped so a slow
+  round trip can be attributed to device capture/transcription,
+  tailnet delivery, brain wake, or execution instead of guessed.
+- **Simple-launch fast-path guidance (skill/docs):** for a plain
+  "open <app>" final, Muse acks, launches directly using a
+  package already known/confirmed on that device, and replies —
+  no screenshot, screen-control session, search or discovery
+  detour first. Consent gates are unchanged; unknown or
+  ambiguous apps still get resolved/asked, not guessed.
+- **Hook prompt example** (skill + docs/VOICE-REALTIME.md): a
+  copy-paste listener/hook prompt that wakes on the **speaking**
+  event, prepares on partials, and executes only on final.
+- **Honest brain-wake latency:** Muse has no direct push-wake
+  endpoint a device can call; prewarm overlaps the wake with
+  speech but does not eliminate it. A very short utterance can
+  still land before Muse is ready — the local ack covers the
+  gap, and no instant-reply claim is made.
+
+## [1.2.1] — 2026-12-22
+- Tray **Change shared folder...**: picker, confirm, ACL grant museme Modify + parent traverse (SID, UAC if needed), agent config roots update preserving pairing, backup/rollback, status verify.
+- Windows client tests fixed path/perm; sensitive encoded/dynamic/download-cradle exec patterns.
+- Setup final onboarding: Done screen now shows a copy-paste prompt
+  for Muse (selectable text + Copy button via Win32 clipboard,
+  Ctrl+C fallback) telling Muse to install/update the skill and
+  `museme-client` (SHA256SUMS-verified), check the same tailnet,
+  then ask for a fresh tray pairing code. README gains a 3-step
+  Tailscale visual/text block above Install.
+
 ## [1.2.0 / Android v0.4.3 alpha] — 2026-12-22
 - Windows voice is **beta**: speaking alert + clear no-mic error proven in VM; real Windows mic capture/transcription not yet live-tested. Android realtime voice proven on K13.
 - Unsigned Windows build: SmartScreen warning expected.

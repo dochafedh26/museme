@@ -728,7 +728,16 @@ class AgentServer(
                 },
             )
         if (voiceSession != null) {
-            out.put("voice_session", voiceSession.toJson())
+            val sessionJson = voiceSession.toJson()
+            out.put("voice_session", sessionJson)
+                .put("voice_session_id", voiceSession.id)
+                // Latency + partial intent hint mirrors (v0.4.4)
+                // so a status poller need not dig into the
+                // nested session; same values, hint is metadata
+                // only and never executed on-device.
+                .put("voice_latency_ms", sessionJson.opt("latency_ms"))
+                .put("voice_intent_hint", sessionJson.opt("intent_hint"))
+                .put("voice_local_ack", voiceSession.localAckAtMs != null)
         }
         Prefs.clientKeyFingerprint(ctx)?.let { out.put("client_key_fingerprint", it) }
         return Response(200, out)
@@ -1583,21 +1592,39 @@ class AgentServer(
                 } else {
                     null
                 }
-                val item = VoiceInbox.enqueue(
+                // session_id dedupe (v0.4.4): a repeat post for
+                // a session that already queued returns the
+                // existing item, never a second one. When the
+                // session is known, its latency stamps + intent
+                // hint ride along.
+                val sessionId = json.optString("session_id", "")
+                    .ifEmpty { json.optString("voice_session_id", "") }
+                val session = sessionId.ifEmpty { null }?.let {
+                    VoiceRealtime.get(ctx, it)
+                }
+                val (item, created) = VoiceInbox.enqueueOnce(
                     ctx,
                     transcript,
                     json.optString("language", ""),
                     confidence,
                     json.optString("source", "android_voice"),
+                    sessionId = sessionId.ifEmpty { null },
+                    session = session,
                 ) ?: return error(400, "transcript required")
-                Response(
-                    200,
-                    JSONObject()
-                        .put("ok", true)
-                        .put("id", item.id)
-                        .put("status", item.status.wire)
-                        .put("expires_at", Proto.rfc3339(item.expiresAtMs())),
-                )
+                if (session != null) {
+                    VoiceRealtime.linkInbox(ctx, session.id, item.id)
+                }
+                val out = JSONObject()
+                    .put("ok", true)
+                    .put("id", item.id)
+                    .put("status", item.status.wire)
+                    .put("deduped", !created)
+                    .put("item", item.toJson())
+                    .put("expires_at", Proto.rfc3339(item.expiresAtMs()))
+                if (item.sessionId != null) {
+                    out.put("session_id", item.sessionId)
+                }
+                Response(200, out)
             }
             else -> error(405, "GET or POST only")
         }
@@ -1608,14 +1635,13 @@ class AgentServer(
         if (id.isEmpty()) return error(400, "id required")
         val item = VoiceInbox.ack(ctx, id)
             ?: return error(404, "voice item not found (expired or deleted)")
-        return Response(
-            200,
-            JSONObject()
-                .put("ok", true)
-                .put("id", item.id)
-                .put("status", item.status.wire)
-                .put("item", item.toJson()),
-        )
+        val out = JSONObject()
+            .put("ok", true)
+            .put("id", item.id)
+            .put("status", item.status.wire)
+            .put("item", item.toJson())
+        if (item.sessionId != null) out.put("session_id", item.sessionId)
+        return Response(200, out)
     }
 
     private fun handleVoiceAck(req: Request): Response {
@@ -1637,13 +1663,13 @@ class AgentServer(
         }
         val item = VoiceInbox.reply(ctx, id, text)
             ?: return error(404, "voice item not found (expired or deleted)")
-        return Response(
-            200,
-            JSONObject()
-                .put("ok", true)
-                .put("id", item.id)
-                .put("status", item.status.wire),
-        )
+        val out = JSONObject()
+            .put("ok", true)
+            .put("id", item.id)
+            .put("status", item.status.wire)
+            .put("item", item.toJson())
+        if (item.sessionId != null) out.put("session_id", item.sessionId)
+        return Response(200, out)
     }
 
     private fun handleVoiceReply(req: Request): Response {
@@ -1753,8 +1779,12 @@ class AgentServer(
             .put("sessions", array)
             .put("pending_voice", VoiceInbox.pendingCount(ctx))
         if (latest != null) {
-            out.put("voice_session", latest.toJson())
-                .put("session", latest.toJson())
+            val sessionJson = latest.toJson()
+            out.put("voice_session", sessionJson)
+                .put("session", sessionJson)
+                .put("voice_session_id", latest.id)
+                .put("voice_latency_ms", sessionJson.opt("latency_ms"))
+                .put("voice_intent_hint", sessionJson.opt("intent_hint"))
         } else {
             out.put("voice_session", JSONObject.NULL)
                 .put("session", JSONObject.NULL)
@@ -1770,7 +1800,7 @@ class AgentServer(
     }
 
     private fun voiceSessionStartResponse(json: JSONObject): Response {
-        val requestedId = json.optString("id", "")
+        val requestedId = voiceSessionId(json)
         val record = if (requestedId.isEmpty()) {
             VoiceRealtime.start(
                 ctx,
@@ -1790,6 +1820,7 @@ class AgentServer(
             JSONObject()
                 .put("ok", true)
                 .put("id", record.id)
+                .put("session_id", record.id)
                 .put("state", record.state.wire)
                 .put("status", record.state.wire)
                 .put("speaking_alert", true)
@@ -1804,6 +1835,11 @@ class AgentServer(
         return voiceSessionStartResponse(json)
     }
 
+    /** Session id under either spelling (id | session_id). */
+    private fun voiceSessionId(json: JSONObject): String =
+        json.optString("id", "")
+            .ifEmpty { json.optString("session_id", "") }
+
     private fun voiceSessionSeq(json: JSONObject): Long? =
         if (json.has("seq") && !json.isNull("seq")) {
             json.optLong("seq")
@@ -1817,7 +1853,7 @@ class AgentServer(
             .ifEmpty { json.optString("partial_transcript", "") }
 
     private fun voiceSessionPartialResponse(json: JSONObject): Response {
-        val id = json.optString("id", "")
+        val id = voiceSessionId(json)
         if (id.isEmpty()) return error(400, "id required")
         val text = voiceSessionText(json)
         if (text.length > VoiceInbox.MAX_TRANSCRIPT_CHARS) {
@@ -1838,9 +1874,11 @@ class AgentServer(
             JSONObject()
                 .put("ok", true)
                 .put("id", record.id)
+                .put("session_id", record.id)
                 .put("state", record.state.wire)
                 .put("seq", record.seq)
                 .put("speaking_alert", record.speaking)
+                .put("intent_hint", record.toJson().opt("intent_hint"))
                 .put("session", record.toJson()),
         )
     }
@@ -1852,7 +1890,7 @@ class AgentServer(
     }
 
     private fun voiceSessionFinalResponse(json: JSONObject): Response {
-        val id = json.optString("id", "")
+        val id = voiceSessionId(json)
         if (id.isEmpty()) return error(400, "id required")
         val text = voiceSessionText(json)
         if (text.length > VoiceInbox.MAX_TRANSCRIPT_CHARS) {
@@ -1876,19 +1914,32 @@ class AgentServer(
             "voice session not speaking (unknown or already " +
                 "cancelled/error/expired)",
         )
-        // Inbox fallback: queue the final for the existing
-        // ack/reply flow exactly once, on the transition only.
-        // (The on-device path queues + links itself; a duplicate
-        // HTTP final then returns the same inbox_id.)
+        // Inbox fallback, exactly once per session_id (v0.4.4):
+        // queue on the transition, and also on a duplicate
+        // final that arrives before the on-device path queued
+        // (inbox_id still null) — enqueueOnce dedupes by
+        // session_id, so the on-device queue then returns this
+        // same item instead of a second one, in either order.
+        // A duplicate after reply/delivery (state replied or
+        // inbox_id already linked) never re-queues. The queued
+        // transcript is the session's final, not whatever a
+        // duplicate final carried.
         var inboxId = record.inboxId
-        if (transitioned && text.isNotBlank() && inboxId == null) {
+        var deduped = !transitioned
+        if (record.state == VoiceSessionState.FINAL &&
+            record.finalTranscript.isNotBlank() && inboxId == null
+        ) {
             val language = json.optString("language", "")
                 .ifEmpty { record.language }
-            val item = VoiceInbox.enqueue(
-                ctx, text, language, confidence,
+            val queued = VoiceInbox.enqueueOnce(
+                ctx, record.finalTranscript, language,
+                record.confidence ?: confidence,
                 json.optString("source", record.source),
+                sessionId = record.id, session = record,
             )
-            if (item != null) {
+            if (queued != null) {
+                val (item, created) = queued
+                deduped = deduped || !created
                 VoiceRealtime.linkInbox(ctx, record.id, item.id)
                 inboxId = item.id
             }
@@ -1896,10 +1947,14 @@ class AgentServer(
         val out = JSONObject()
             .put("ok", true)
             .put("id", record.id)
+            .put("session_id", record.id)
             .put("state", record.state.wire)
             .put("status", record.state.wire)
             .put("seq", record.seq)
             .put("speaking_alert", false)
+            .put("deduped", deduped)
+            .put("local_ack", record.localAckAtMs != null)
+            .put("local_ack_text", VoiceRealtime.LOCAL_ACK_TEXT)
             .put("session", record.toJson())
         if (inboxId != null) out.put("inbox_id", inboxId)
         return Response(200, out)
@@ -1912,7 +1967,7 @@ class AgentServer(
     }
 
     private fun voiceSessionCancelResponse(json: JSONObject): Response {
-        val id = json.optString("id", "")
+        val id = voiceSessionId(json)
         if (id.isEmpty()) return error(400, "id required")
         val existing = VoiceRealtime.get(ctx, id)
         val record = VoiceRealtime.cancel(ctx, id)
@@ -1924,6 +1979,7 @@ class AgentServer(
             JSONObject()
                 .put("ok", true)
                 .put("id", record.id)
+                .put("session_id", record.id)
                 .put("state", record.state.wire)
                 .put("status", record.state.wire)
                 .put("cancelled", true)
@@ -1939,7 +1995,7 @@ class AgentServer(
     }
 
     private fun voiceSessionHeartbeatResponse(json: JSONObject): Response {
-        val id = json.optString("id", "")
+        val id = voiceSessionId(json)
         if (id.isEmpty()) return error(400, "id required")
         val record = VoiceRealtime.heartbeat(ctx, id)
             ?: return error(409, "voice session not speaking")
@@ -1948,6 +2004,7 @@ class AgentServer(
             JSONObject()
                 .put("ok", true)
                 .put("id", record.id)
+                .put("session_id", record.id)
                 .put("state", record.state.wire)
                 .put("speaking_alert", true)
                 .put(
@@ -1985,18 +2042,25 @@ class AgentServer(
         val array = JSONArray()
         for (event in result.events) array.put(event.toJson())
         val speaking = VoiceRealtime.speaking(ctx) != null
-        return Response(
-            200,
-            JSONObject()
-                .put("ok", true)
-                .put("events", array)
-                .put("seq", result.seq)
-                .put("timeout", result.timeout)
-                .put("speaking", speaking)
-                .put("voice_speaking", speaking)
-                .put("heartbeat", result.timeout)
-                .put("pending_voice", VoiceInbox.pendingCount(ctx)),
-        )
+        val out = JSONObject()
+            .put("ok", true)
+            .put("events", array)
+            .put("seq", result.seq)
+            .put("timeout", result.timeout)
+            .put("speaking", speaking)
+            .put("voice_speaking", speaking)
+            .put("heartbeat", result.timeout)
+            .put("pending_voice", VoiceInbox.pendingCount(ctx))
+        // Latest session + latency/hint mirrors (v0.4.4); the
+        // events themselves carry per-event latency snapshots.
+        VoiceRealtime.latest(ctx)?.let { latest ->
+            val sessionJson = latest.toJson()
+            out.put("voice_session", sessionJson)
+                .put("voice_session_id", latest.id)
+                .put("voice_latency_ms", sessionJson.opt("latency_ms"))
+                .put("voice_intent_hint", sessionJson.opt("intent_hint"))
+        }
+        return Response(200, out)
     }
 
     private fun handleLaunch(json: JSONObject): Response {

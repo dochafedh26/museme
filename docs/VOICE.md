@@ -1,4 +1,4 @@
-# Voice — talk to Muse (push-to-talk) — v1.2
+# Voice — talk to Muse (push-to-talk) — v1.2.3 / Android v0.4.4
 
 You always talk to Muse, not to MuseME. Muse is the brain;
 MuseME is only its ears (and, when Muse acts, its arms/eyes).
@@ -44,6 +44,41 @@ Design rule, non-negotiable:
   `voice-list`, then `voice-ack <id>`, act, then
   `voice-reply <id> <text...>`. `GET /v1/status` carries
   `pending_voice` / `voice_working` / `voice_replies` counts.
+
+### Latency flow (1.2.2/1.2.3): wake on speaking, prepare on partial, execute on final
+
+- **Wake on speaking (prewarm):** the speaking alert fires at
+  push-to-talk press, before any transcript, and wakes Muse
+  through the sleeping `voice-wait` listener. Muse prewarms
+  (context, device status, re-armed listener) while you are
+  still talking.
+- **Partial intent prepare:** partial transcripts let Muse
+  prepare the likely intent (target device/app, staged
+  arguments) with **no side effects** — no launch, no consent
+  card, no "done" reply. Partials can revise or be cancelled.
+- **Final execute:** only the final transcript is authoritative
+  and executed, through the normal consent gates. For a simple
+  "open <app>" final, Muse takes the fast path — ack, launch
+  the package already known/confirmed on that device, reply —
+  with no screenshot/screen-control/discovery detour. That is
+  Muse acting sooner, not on-device execution and not a
+  consent bypass; unknown/ambiguous apps are resolved or asked,
+  never guessed.
+- **Instant local ack:** the device acknowledges immediately at
+  press (listening/sent) without waiting for Muse to wake. It
+  is not Muse working, not consent and not execution.
+- **Session dedupe:** one session executes once — duplicate
+  events, retries, listener re-arms and the inbox fallback for
+  the same session never re-run the action.
+- **Latency timestamps:** speaking / first partial / final /
+  Muse ack / action-reply stages are timestamped so slowness
+  can be attributed (device, tailnet, brain wake, execution).
+- **Honest brain-wake latency:** prewarm overlaps Muse's wake
+  with your speech but cannot eliminate it — there is no
+  direct push-wake endpoint a device can call. A very short
+  utterance can finish before Muse is ready; the local ack
+  covers the gap. No instant-reply claim. Detail:
+  [VOICE-REALTIME.md](VOICE-REALTIME.md).
 
 ## Voice inbox protocol (Windows + Android parity)
 

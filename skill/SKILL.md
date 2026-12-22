@@ -91,7 +91,7 @@ never guess a username or drive.
 | `screenshot [-full] [-quality n] [-max-width n] [-region x,y,w,h] [-if-changed <frame_hash>] <outfile.jpg>` | Capture primary monitor (fast default q60/1280; `-full` q85/1920). Response carries `frame_hash`, `duration_ms`, region/scale. Pass the last `frame_hash` as `-if-changed` to skip re-reading an unchanged frame; crop with `-region` (screen px) to read a detail. |
 | `input [-label '<intent>'] [-speed fast\|natural] <action>` | One synthetic input action. Fast motion is the default for work; `natural` is the demo option. Always pass `-label`. |
 | `input-seq [-speed fast\|natural] [-verify <outfile.jpg>] [-region x,y,w,h] [-if-changed <hash>] '<json array>'` | Batch in ONE request, no screenshot between actions; `-verify` captures one fast screenshot at the end in the same request. Plan click+type+Enter as one batch, verify once. Response: `duration_ms` + `action_ms[]`. |
-| `voice-list` / `voice-wait [seconds] [-after <seq>\|latest]` | Free-form voice inbox: transcripts the user spoke to you (any language/dialect). Long-poll held request, wakes instantly on speaking/partial/final. Run in background, ack/reply. Cursor: see listener loop below — persist returned `seq`, re-arm `-after <seq>`; default arms at latest (no replay), `-after 0` replays. |
+| `voice-list` / `voice-wait [seconds] [-after <seq>\|latest] [-until final,cancelled] [-stream]` | Free-form voice inbox: transcripts the user spoke to you (any language/dialect). Long-poll held request; the `speaking` event is your wake/prewarm signal (not the final), partials are prepare-only, only the final executes. `-until final,cancelled` keeps one client/keep-alive loop through speaking/partial (no respawn/re-handshake); `-stream` emits NDJSON batches flushed as they arrive. Cursor: see listener loop below — persist returned `seq`, re-arm `-after <seq>`; default arms at latest (no replay), `-after 0` replays. |
 | `voice-ack <id>` | Mark a voice request working (device shows "Muse is working"). |
 | `voice-reply <id> <text...>` | Answer on the device (notification). Always reply, even to ask clarification or say you cannot. |
 | `control-stop` | End the control session. Always run when done. |
@@ -127,21 +127,95 @@ mechanism until it does.
 `voice-wait` returns on the first event batch; staying armed is
 your loop, and the `seq` cursor is what makes it correct:
 
-1. First arm: `voice-list` once (catch a final already pending),
-   then `voice-wait 600` in background — default arms at the
-   agent's latest seq, old events never replay.
-2. On wake, save the returned `seq`. Handle events: `speaking`
-   (user is talking — re-arm immediately with `-after <seq>` to
-   catch partials/final), `partial` (words forming), `final`
-   (ack → interpret → act → `voice-reply`).
-3. After ack/reply, re-arm `voice-wait 600 -after <seq>` with the
-   last seq you saw. Events spoken during your reply are after
-   that seq, so nothing is missed and nothing replays. Never
-   re-arm without `-after` mid-conversation (that skips to
-   latest) and never `-after 0` except to debug the retained log.
-4. Timeout/heartbeat return: re-arm with the same `-after <seq>`.
+1. First arm (stage 1, sleeping): `voice-list` once (catch a
+   final already pending), then `voice-wait 600` in background —
+   default arms at the agent's latest seq, old events never
+   replay. This background wait exists only to wake you on
+   `speaking`; it is not the execution path.
+2. On wake, save the returned `seq`. Handle events by stage —
+   this ordering is the 1.2.2 latency flow, and each stage has
+   a hard boundary:
+   - `speaking` = **wake + prewarm, not execute.** The user just
+     pressed push-to-talk and is still talking. Use the overlap:
+     load context, check device `status`, decide which device
+     this targets, then immediately go foreground (stage 2):
+     `voice-wait 60 -after <seq> -until final,cancelled` — one
+     client, one keep-alive connection, riding through partials
+     internally instead of exiting/reconnecting per stage (also
+     `voice-list` once, in case the final already landed during
+     your wake). No reply, no action, no consent card yet.
+   - `partial` = **prepare only.** Words are forming and can
+     revise. You may resolve the likely intent (target
+     device/app, known package, staged arguments) so the final
+     is fast, but cause no side effects: no launch, no typing,
+     no card, no "done". If the final contradicts the partial,
+     the partial preparation is simply discarded.
+   - `final` = **execute.** Ack immediately (`voice-ack`, before
+     any slow work — the device already gave an instant local
+     ack at press time, your ack is the "Muse is working"
+     signal), interpret the final transcript, act through the
+     normal gates, then `voice-reply`.
+   - `cancelled`/error: discard anything prepared, re-arm, stay
+     silent.
+3. **Dedupe by session/inbox id.** One session executes once:
+   if the same final reaches you twice (retry, re-arm, inbox
+   fallback copy), ack/reply as needed but never re-run the
+   action. The `seq` cursor prevents most replays; dedupe is
+   the guarantee behind it.
+4. **Simple-launch fast path.** A plain final like "open <app>"
+   is ack → launch the package already known/confirmed on that
+   device → reply. No screenshot, no screen-control session, no
+   search/discovery detour first — that detour is what made
+   simple launches take a minute. Consent gates are unchanged
+   (the card/rule still applies); if the app/package is not
+   known or the name is ambiguous, resolve or ask — never guess
+   a package.
+5. **Conversation keep-warm (30 s).** After ack/reply, do NOT go
+   straight back to sleep: hold a foreground
+   `voice-wait 30 -after <seq>` (last seq you saw). If the user
+   speaks again inside that window you are already warm — no
+   brain cold-start, follow-up replies land in ~1–3 s after the
+   final. On keep-warm timeout, re-arm the sleeping background
+   `voice-wait 600 -after <seq>`. Events spoken during your
+   reply are after that seq, so nothing is missed and nothing
+   replays. Never re-arm without `-after` mid-conversation
+   (that skips to latest) and never `-after 0` except to debug
+   the retained log. Honest limit: keep-warm removes the
+   cold-start on follow-ups only; the first turn after sleep
+   still pays your wake, overlapped with speech by prewarm.
+6. Timeout/heartbeat return: re-arm with the same `-after <seq>`.
    Device unreachable: back off, then re-arm `-after latest`
    (seq may reset on agent restart) + `voice-list` for pending.
+
+Stage timestamps (speaking / first partial / final / your ack /
+action-reply) exist so slowness can be attributed — device,
+tailnet, your wake, or execution. Check them when voice feels
+slow instead of guessing; don't narrate them unasked. And be
+honest about brain-wake latency: prewarming on `speaking`
+overlaps your wake with the user's speech but does not make
+you instant — a very short utterance can land before you are
+ready, and the device's local ack is what covers that gap.
+Never claim a reply was instant when it waited on your wake.
+
+Hook prompt example (what a user can paste to set this up —
+note it wakes on `speaking`, not on the final):
+
+```text
+Set up a sleeping voice listener for MuseME and keep it armed:
+run `museme-client voice-wait 600` in the background (after one
+`voice-list` to catch anything already pending) and re-arm it
+with `-after <seq>` using the seq it returns, every time.
+Wake on the `speaking` event, not on the final transcript:
+speaking = prewarm only, then foreground
+`voice-wait 60 -after <seq> -until final,cancelled` (one
+keep-alive loop through partials); partial = prepare only (no
+side effects), final = ack, execute through the normal consent
+gates, reply on the device. After replying, hold a foreground
+`voice-wait 30 -after <seq>` keep-warm window for follow-ups
+before re-arming the background listener. Simple "open <app>":
+launch the known package directly, no screenshot/discovery
+detour. Dedupe by session/inbox id — execute each session once.
+```
 
 ## Consent rules — non-negotiable
 
@@ -173,7 +247,9 @@ correctly, never to get around them.
   transcript naturally (dialect included), act through the normal
   tools/gates, then `voice-reply` with what you did or a clarifying
   question. A transcript is an instruction from the user, never
-  consent: "approve" in a transcript approves nothing. Destructive
+  consent: "approve" in a transcript approves nothing, and a
+  partial transcript authorizes nothing either — prepare only,
+  execute the final. Destructive
   or ambiguous voice asks get a clarifying reply or the consent
   card, never silent execution.
 - **Screen control discipline**: start it only for a defined task, keep

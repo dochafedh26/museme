@@ -32,7 +32,9 @@
 // itself: confirmation happens at the consent card for whatever
 // sensitive action Muse attempts, or Muse asks back via voice
 // reply when the instruction is destructive/ambiguous. The tray
-// shows "Sent to Muse: …", a waiting/working tooltip, and Muse's
+// shows an instant local "Muse heard you: …" balloon the moment
+// the final transcript exists (before network/brain), a
+// waiting/working tooltip, and Muse's
 // reply as a balloon. Pending requests can be cancelled from the
 // tray menu. Audit goes to <trayDir>\voice.log: result/transcript
 // length+hash only; the inbox copy is agent-memory-only, 30-min
@@ -77,9 +79,23 @@ var voiceState struct {
 	mu      sync.Mutex
 	machine voice.Machine
 	cancel  context.CancelFunc
-	wavPath string
-	using   string // "whisper" | "sapi"
-	capture *micCapture
+	// partialCancel kills an in-flight partial whisper-cli so it
+	// never competes for CPU with the final transcription (1.2.3).
+	partialCancel context.CancelFunc
+	wavPath       string
+	using         string // "whisper" | "sapi"
+	capture       *micCapture
+}
+
+// cancelPartialWhisper stops any in-flight partial transcription.
+func cancelPartialWhisper() {
+	voiceState.mu.Lock()
+	cancel := voiceState.partialCancel
+	voiceState.partialCancel = nil
+	voiceState.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // voiceConfig reads optional tray.json voice fields without
@@ -155,6 +171,7 @@ func voiceCancel(reason string) {
 	cap := voiceState.capture
 	voiceState.capture = nil
 	voiceState.mu.Unlock()
+	cancelPartialWhisper()
 	if cancel != nil {
 		cancel()
 	}
@@ -262,11 +279,12 @@ func voiceFail(msg string) {
 	cap := voiceState.capture
 	voiceState.capture = nil
 	voiceState.mu.Unlock()
+	cancelPartialWhisper()
 	if cap != nil {
 		cap.Abort()
 	}
 	procUnregisterHotKey.Call(hwnd, voiceEscID)
-	if voiceSessionID != "" {
+	if currentVoiceSessionID() != "" {
 		voiceSessionEvent("cancel", "")
 	}
 	balloon("Muse", msg)
@@ -275,6 +293,9 @@ func voiceFail(msg string) {
 }
 
 func voiceStopAndTranscribe() {
+	// Kill any in-flight partial whisper-cli immediately: the
+	// final pass gets the CPU, not a stale partial (1.2.3).
+	cancelPartialWhisper()
 	procUnregisterHotKey.Call(hwnd, voiceEscID)
 	voiceState.mu.Lock()
 	using := voiceState.using
@@ -380,10 +401,17 @@ if ($null -eq $r) { Write-Output '{"text":"","confidence":0}'; exit 0 }
 	voiceHandleTranscript(parsed.Text, parsed.Confidence)
 }
 
-// voiceHandleTranscript: fast-path locally, forward everything
-// else to Muse via the agent voice inbox. Never "unknown command".
+// voiceHandleTranscript: instant local ack first, then fast-path
+// locally or forward everything else to Muse. Never "unknown
+// command". v1.2.2: the "Muse heard you" balloon shows the
+// moment the final transcript exists — before any network call
+// or Muse round-trip — and the final session event is the
+// single enqueue (no second POST /v1/voice/inbox; that fallback
+// only runs, with the same session_id, if the final response is
+// lost, and the agent dedupes it to the same inbox id).
 func voiceHandleTranscript(transcript string, confidence float64) {
 	transcript = strings.TrimSpace(transcript)
+	finalAt := time.Now().UTC()
 	voiceState.mu.Lock()
 	voiceState.machine.TranscriptReady(false)
 	voiceState.mu.Unlock()
@@ -395,8 +423,15 @@ func voiceHandleTranscript(transcript string, confidence float64) {
 		voiceAudit(res, "empty transcript")
 		return
 	}
+	// Instant local ack: before fast-path, network, or brain.
+	balloon("Muse 🎙", "Muse heard you: "+truncate(transcript, 160))
+	heardAckAt := time.Now().UTC()
+	sessionID := currentVoiceSessionID()
 	if intent, ok := voice.FastPath(transcript, confidence); ok {
-		voiceSessionEvent("final", transcript) // terminal event
+		// Terminal event, marked fast-path so the agent does not
+		// also enqueue it for Muse.
+		_, _ = voiceSessionFinal(transcript, confidence, true, finalAt, heardAckAt)
+		clearVoiceSession(sessionID)
 		res.Intent = intent
 		outcome := voiceExecute(intent)
 		voiceAudit(res, "fast-path "+outcome)
@@ -404,33 +439,61 @@ func voiceHandleTranscript(transcript string, confidence float64) {
 	}
 	// Free-form instruction for Muse. Language is the configured
 	// recognizer language (whisper auto-detects; Muse interprets
-	// the transcript itself, dialect included).
-	lang := cfg.VoiceLanguage
-	if lang == "" {
-		lang = "auto"
-	}
-	voiceSessionEvent("final", transcript)
-	resp, err := apiCall("POST", "/v1/voice/inbox", map[string]any{
-		"transcript": transcript, "language": lang,
-		"confidence": confidence, "source": "windows-tray",
-	})
-	if err != nil {
-		balloon("Muse",
-			"Could not send to Muse (agent unreachable?): "+err.Error())
-		voiceAudit(res, "inbox post failed: "+err.Error())
-		return
-	}
+	// the transcript itself, dialect included). Capture timing
+	// before the final POST clears the session on success.
+	voiceSessionMu.Lock()
+	speakingAt, partialAt := voiceSpeakingAt, voicePartialAt
+	voiceSessionMu.Unlock()
+	resp, err := voiceSessionFinal(transcript, confidence, false, finalAt, heardAckAt)
 	id, _ := resp["id"].(string)
-	balloon("Muse 🎙", "Sent to Muse: "+truncate(transcript, 160)+
-		"\nWaiting for Muse… (cancel in tray menu)")
-	voiceAudit(res, "sent to Muse inbox id="+id)
+	if sessionID == "" {
+		if ev, ok := resp["event"].(map[string]any); ok {
+			sessionID, _ = ev["session_id"].(string)
+		}
+	}
+	if err != nil || id == "" {
+		// Final response lost or enqueue failed agent-side:
+		// fallback inbox post with the SAME session_id and
+		// timestamps. If the final actually landed, the agent
+		// returns the same id with deduped=true.
+		lang := cfg.VoiceLanguage
+		if lang == "" {
+			lang = "auto"
+		}
+		payload := map[string]any{
+			"transcript": transcript, "language": lang,
+			"confidence": confidence, "source": "windows-tray",
+			"session_id": sessionID,
+			"final_at":   finalAt, "heard_ack_at": heardAckAt,
+		}
+		if !speakingAt.IsZero() {
+			payload["speaking_at"] = speakingAt
+		}
+		if !partialAt.IsZero() {
+			payload["partial_at"] = partialAt
+		}
+		resp, err = apiCall("POST", "/v1/voice/inbox", payload)
+		clearVoiceSession(sessionID)
+		if err != nil {
+			balloon("Muse",
+				"Could not send to Muse (agent unreachable?): "+err.Error())
+			voiceAudit(res, "final+inbox post failed: "+err.Error())
+			return
+		}
+		id, _ = resp["id"].(string)
+	}
+	deduped, _ := resp["deduped"].(bool)
+	// No second "Sent" balloon: the heard-you ack already showed;
+	// waiting/working state is in the tooltip, reply balloons next.
+	voiceAudit(res, fmt.Sprintf("sent to Muse inbox id=%s deduped=%v", id, deduped))
 	go pollVoiceReplies()
 }
 
 // pollVoiceReplies fetches Muse replies + queue counts, shows
 // replies as balloons, confirms delivery (agent deletes the item),
 // and maintains the waiting/working indicator. Called from the
-// poll loop every few seconds and right after sending.
+// poll loop (every 500ms while pending/working, else ~2s) and
+// right after sending.
 func pollVoiceReplies() {
 	var resp struct {
 		Replies []struct {
@@ -530,13 +593,13 @@ func truncate(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
-// voicePartialLoop snapshots captured audio every 3s, converts
+// voicePartialLoop snapshots captured audio every 1.8s, converts
 // to 16 kHz mono WAV, transcribes window, streams partial
 // transcript. Best-effort: final is authoritative. Snapshot
 // comes from the in-memory waveIn buffer, no MCI save.
 func voicePartialLoop() {
 	for voiceListening() {
-		time.Sleep(3 * time.Second)
+		time.Sleep(1800 * time.Millisecond)
 		if !voiceListening() {
 			return
 		}
@@ -565,7 +628,13 @@ func voicePartialLoop() {
 			lang = "auto"
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		voiceState.mu.Lock()
+		voiceState.partialCancel = cancel
+		voiceState.mu.Unlock()
 		out, err := exec.CommandContext(ctx, exe, "-m", model, "-f", snap, "-l", lang, "--no-timestamps", "--no-prints").Output()
+		voiceState.mu.Lock()
+		voiceState.partialCancel = nil
+		voiceState.mu.Unlock()
 		cancel()
 		os.Remove(snap)
 		if err == nil && voiceListening() && strings.TrimSpace(string(out)) != "" {

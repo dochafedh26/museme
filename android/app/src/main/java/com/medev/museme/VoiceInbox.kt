@@ -35,6 +35,13 @@ import java.util.UUID
  *    the transcript immediately; the device marks the reply
  *    delivered after showing it, which deletes the item.
  *
+ * Dedupe (v0.4.4): an item queued from a realtime session
+ * carries its session_id and enqueueOnce queues at most one
+ * item per session_id, so a duplicate final (on-device +
+ * HTTP, in either order) can never double-queue. Latency
+ * stamps (speaking/partial/final/local ack/ack/reply) and
+ * the partial intent hint ride the item JSON.
+ *
  * Privacy: the queue is memory-only, items expire after
  * 30 minutes (renewed per state change), reply deletes the
  * transcript immediately, delivered/cancel deletes the item,
@@ -102,6 +109,18 @@ data class VoiceItem(
     var status: VoiceItemState = VoiceItemState.PENDING,
     var reply: String = "",
     var stateChangedAtMs: Long = createdAtMs,
+    /** Realtime session this item came from; dedupe key. */
+    val sessionId: String? = null,
+    // Latency stamps (v0.4.4), copied from the session at
+    // enqueue; ack/reply stamped here on transition.
+    var speakingAtMs: Long? = null,
+    var firstPartialAtMs: Long? = null,
+    var lastPartialAtMs: Long? = null,
+    var finalAtMs: Long? = null,
+    var localAckAtMs: Long? = null,
+    var ackAtMs: Long? = null,
+    var replyAtMs: Long? = null,
+    var intentHint: VoiceIntentHint? = null,
 ) {
     /** 30-minute expiry, renewed at every state change. */
     fun expiresAtMs(): Long = stateChangedAtMs + VoiceInbox.EXPIRY_MS
@@ -123,6 +142,24 @@ data class VoiceItem(
             json.put("confidence", JSONObject.NULL)
         }
         if (status == VoiceItemState.REPLIED) json.put("reply", reply)
+        if (sessionId != null) {
+            json.put("session_id", sessionId)
+        } else {
+            json.put("session_id", JSONObject.NULL)
+        }
+        json.put("local_ack", localAckAtMs != null)
+        if (localAckAtMs != null) {
+            json.put("local_ack_text", VoiceRealtime.LOCAL_ACK_TEXT)
+        }
+        if (intentHint != null && status != VoiceItemState.REPLIED) {
+            json.put("intent_hint", intentHint!!.toJson())
+        } else {
+            json.put("intent_hint", JSONObject.NULL)
+        }
+        VoiceLatencyJson.putStamps(
+            json, speakingAtMs, firstPartialAtMs, lastPartialAtMs,
+            finalAtMs, localAckAtMs, ackAtMs, replyAtMs,
+        )
         return json
     }
 }
@@ -157,7 +194,6 @@ class VoiceInboxCore(
     fun count(nowMs: Long, status: VoiceItemState): Int =
         all(nowMs).count { it.status == status }
 
-    @Synchronized
     fun enqueue(
         transcript: String,
         language: String,
@@ -165,12 +201,59 @@ class VoiceInboxCore(
         source: String,
         nowMs: Long,
         id: String = UUID.randomUUID().toString(),
-    ): VoiceItem? {
+        sessionId: String? = null,
+        speakingAtMs: Long? = null,
+        firstPartialAtMs: Long? = null,
+        lastPartialAtMs: Long? = null,
+        finalAtMs: Long? = null,
+        localAckAtMs: Long? = null,
+        intentHint: VoiceIntentHint? = null,
+    ): VoiceItem? = enqueueOnce(
+        transcript, language, confidence, source, nowMs, id,
+        sessionId, speakingAtMs, firstPartialAtMs, lastPartialAtMs,
+        finalAtMs, localAckAtMs, intentHint,
+    )?.first
+
+    /**
+     * Queue exactly once per session_id (v0.4.4 duplicate-final
+     * dedupe): a repeat enqueue for a session that already has
+     * an item returns that item with created=false, whatever
+     * transcript the repeat carried. Same for a repeat item id.
+     * Items without a session_id keep the old behaviour.
+     */
+    @Synchronized
+    fun enqueueOnce(
+        transcript: String,
+        language: String,
+        confidence: Float?,
+        source: String,
+        nowMs: Long,
+        id: String = UUID.randomUUID().toString(),
+        sessionId: String? = null,
+        speakingAtMs: Long? = null,
+        firstPartialAtMs: Long? = null,
+        lastPartialAtMs: Long? = null,
+        finalAtMs: Long? = null,
+        localAckAtMs: Long? = null,
+        intentHint: VoiceIntentHint? = null,
+    ): Pair<VoiceItem, Boolean>? {
         val text = transcript.trim()
         if (text.isEmpty() || text.length > VoiceInbox.MAX_TRANSCRIPT_CHARS) {
             return null
         }
         pruneExpired(nowMs)
+        val existing = items.firstOrNull {
+            it.id == id ||
+                (!sessionId.isNullOrEmpty() && it.sessionId == sessionId)
+        }
+        if (existing != null) {
+            onEvent(
+                "voice_inbox", auditDetail(existing),
+                "duplicate suppressed session_id=${sessionId ?: ""} " +
+                    "status=${existing.status.wire}",
+            )
+            return existing to false
+        }
         while (items.size >= VoiceInbox.MAX_ITEMS) {
             val dropped = items.removeAt(0)
             onEvent(
@@ -185,10 +268,24 @@ class VoiceInboxCore(
             confidence = confidence,
             source = source.ifEmpty { "android_voice" },
             createdAtMs = nowMs,
+            sessionId = sessionId?.ifEmpty { null },
+            speakingAtMs = speakingAtMs,
+            firstPartialAtMs = firstPartialAtMs,
+            lastPartialAtMs = lastPartialAtMs,
+            finalAtMs = finalAtMs,
+            localAckAtMs = localAckAtMs,
+            intentHint = intentHint,
         )
         items.add(item)
         onEvent("voice_inbox", auditDetail(item), "queued status=pending")
-        return item
+        return item to true
+    }
+
+    /** Item queued from a realtime session, if any. */
+    @Synchronized
+    fun bySessionId(sessionId: String, nowMs: Long): VoiceItem? {
+        pruneExpired(nowMs)
+        return items.firstOrNull { it.sessionId == sessionId }
     }
 
     /**
@@ -202,6 +299,7 @@ class VoiceInboxCore(
         val item = items.firstOrNull { it.id == id } ?: return null
         if (item.status == VoiceItemState.PENDING) {
             item.status = VoiceItemState.WORKING
+            if (item.ackAtMs == null) item.ackAtMs = nowMs
             item.stateChangedAtMs = nowMs
             onEvent("voice_inbox", auditDetail(item), "acked status=working")
         }
@@ -222,6 +320,9 @@ class VoiceInboxCore(
             return null
         }
         val transcriptAudit = auditDetail(item)
+        if (item.replyAtMs == null) item.replyAtMs = nowMs
+        if (item.ackAtMs == null) item.ackAtMs = nowMs
+        item.intentHint = null
         item.reply = clean
         item.transcript = ""
         item.status = VoiceItemState.REPLIED
@@ -274,7 +375,8 @@ class VoiceInboxCore(
     }
 
     fun auditDetail(item: VoiceItem): String =
-        "id=${item.id} lang=${item.language} source=${item.source} " +
+        "id=${item.id} session_id=${item.sessionId ?: ""} " +
+            "lang=${item.language} source=${item.source} " +
             "status=${item.status.wire} " +
             "transcript_len=${item.transcript.length} " +
             "transcript_sha256=" +
@@ -314,10 +416,43 @@ object VoiceInbox {
         language: String,
         confidence: Float? = null,
         source: String = "android_voice",
-    ): VoiceItem? = core(ctx).enqueue(
+        sessionId: String? = null,
+        session: VoiceSessionRecord? = null,
+    ): VoiceItem? = enqueueOnce(
+        ctx, transcript, language, confidence, source,
+        sessionId, session,
+    )?.first
+
+    /**
+     * Exactly-once queue per session_id (v0.4.4). Latency
+     * stamps + intent hint are copied from [session] when the
+     * caller has the realtime record (on-device final and the
+     * HTTP final handler both do).
+     */
+    @Synchronized
+    fun enqueueOnce(
+        ctx: Context,
+        transcript: String,
+        language: String,
+        confidence: Float? = null,
+        source: String = "android_voice",
+        sessionId: String? = null,
+        session: VoiceSessionRecord? = null,
+    ): Pair<VoiceItem, Boolean>? = core(ctx).enqueueOnce(
         transcript, language, confidence, source,
         System.currentTimeMillis(),
+        sessionId = sessionId ?: session?.id,
+        speakingAtMs = session?.speakingAtMs,
+        firstPartialAtMs = session?.firstPartialAtMs,
+        lastPartialAtMs = session?.lastPartialAtMs,
+        finalAtMs = session?.finalAtMs,
+        localAckAtMs = session?.localAckAtMs,
+        intentHint = session?.intentHint,
     )
+
+    @Synchronized
+    fun bySessionId(ctx: Context, sessionId: String): VoiceItem? =
+        core(ctx).bySessionId(sessionId, System.currentTimeMillis())
 
     @Synchronized
     fun list(ctx: Context): List<VoiceItem> =
@@ -345,8 +480,11 @@ object VoiceInbox {
 
     /** Client ack = claim (pending -> working, idempotent). */
     @Synchronized
-    fun ack(ctx: Context, id: String): VoiceItem? =
-        core(ctx).ack(id, System.currentTimeMillis())
+    fun ack(ctx: Context, id: String): VoiceItem? {
+        val item = core(ctx).ack(id, System.currentTimeMillis())
+        if (item != null) VoiceRealtime.markAckedByInbox(ctx, item.id)
+        return item
+    }
 
     @Synchronized
     fun reply(ctx: Context, id: String, text: String): VoiceItem? {

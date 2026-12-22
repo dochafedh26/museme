@@ -53,7 +53,7 @@ import (
 // Version is the release this setup installs. Kept as a const (the core
 // agent also uses a const), so the build scripts name artifacts with the
 // same string instead of using -ldflags -X.
-const Version = "1.2.0"
+const Version = "1.2.1"
 
 const (
 	AgentUserName   = "museme"
@@ -311,7 +311,7 @@ func NewTrayConfig(tailnetIP, fingerprint string) TrayConfig {
 		Fingerprint:        strings.ToLower(fingerprint),
 		AllowScreenControl: false,
 		WatchdogEnabled:    boolPtr(true),
-		UpdateRepo:         "dochafedh26/museme",
+		UpdateRepo:         MuseMERepo,
 	}
 }
 
@@ -992,6 +992,91 @@ func ShortFingerprint(fp string) string {
 		groups = append(groups, fp[i:i+4])
 	}
 	return strings.Join(groups, " ")
+}
+
+// --- final onboarding prompt ---------------------------------------------------
+
+// MuseMERepo is the public release/skill repository the final
+// onboarding prompt points Muse at. It is also the tray's default
+// update-check repository.
+const MuseMERepo = "dochafedh26/museme"
+
+// MuseOnboardingPrompt is the copy-paste prompt shown on the
+// wizard's Done screen. The user pastes it into their Muse chat;
+// Muse (the brain) then installs/updates its own skill + client,
+// checks that its VM is on the same tailnet, and only then asks the
+// user for a fresh tray pairing code. Setup deliberately does not
+// embed a pairing code here: codes are single-use, expire in
+// PairingHintWindow, and are minted by the tray when the user is
+// ready, so a code baked into this prompt could expire while Muse
+// is still installing the client.
+func MuseOnboardingPrompt(workspace string, paired bool) string {
+	repo := "https://github.com/" + MuseMERepo
+	var b strings.Builder
+	b.WriteString("Please finish setting up MuseME with my Windows PC. " +
+		"You are the brain; MuseME is only your arms, eyes and ears on that PC, " +
+		"and I will keep talking to you, not to MuseME.\n\n")
+	fmt.Fprintf(&b, "1. Install or update the MuseME skill from %s/blob/v%s/skill/SKILL.md "+
+		"(save it as a custom skill if you can; otherwise read and follow it now). "+
+		"It contains the consent rules, not just the commands.\n", repo, Version)
+	fmt.Fprintf(&b, "2. Install or update museme-client %s for your OS/architecture from "+
+		"%s/releases/tag/v%s. Verify the download against SHA256SUMS from the same release, "+
+		"make it executable, and put it where the skill/wrapper expects it "+
+		"(for example ~/.local/bin/museme-client). Preserve any existing "+
+		"~/.config/museme pairing/config unless I tell you to replace it.\n", Version, repo, Version)
+	b.WriteString("3. Check that your VM is connected through Muse's Tailscale connector " +
+		"to the same tailnet as my PC. If it is not, guide me through connecting it. " +
+		"Never ask me for my Tailscale or Windows password.\n")
+	if paired {
+		b.WriteString("4. Setup kept my existing pairing, so run `status` first and report " +
+			"the agent version, mode and shared folder. Only if status shows the pairing " +
+			"is missing/revoked (after checking Tailscale) ask me for a fresh pairing code: " +
+			"I will click the MuseME tray icon > Pair a Muse and paste the code " +
+			"(single-use, expires in " + PairingHintWindow + "). Pair with it, tell me the " +
+			"fingerprint you printed so I can approve the matching confirmation on the PC, " +
+			"then run `status` again.\n")
+	} else {
+		b.WriteString("4. When steps 1-3 are ready, ask me for a fresh pairing code. " +
+			"I will click the MuseME tray icon > Pair a Muse and paste the code " +
+			"(single-use, expires in " + PairingHintWindow + "). Pair with it, tell me the " +
+			"fingerprint you printed so I can approve the matching confirmation on the PC, " +
+			"then run `status` and report the agent version, mode and shared folder.\n")
+	}
+	if ws := strings.TrimSpace(workspace); ws != "" {
+		fmt.Fprintf(&b, "\nShared folder on my PC: %s\n", ws)
+	}
+	b.WriteString("\nReport each step as you go, and do not claim success until `status` succeeds.")
+	return b.String()
+}
+
+// DoneScreenText is the heading/body above the prompt box on the
+// wizard's final screen.
+func DoneScreenText(paired bool) (heading, body string) {
+	if paired {
+		return "Pairing kept — optionally refresh your Muse",
+			"Your existing pairing was kept, so your Muse can connect right away. " +
+				"Copy this prompt only if you want Muse to update its skill/client and verify status."
+	}
+	return "Last step: give this prompt to your Muse",
+		"Click Copy prompt, paste it into your Muse chat, and send. Muse will install " +
+			"its skill/client, check Tailscale, then ask you for the pairing code from the " +
+			"tray icon (near the clock; check the ^ overflow if you don't see it)."
+}
+
+// CopyPromptButtonLabel labels the Done screen's copy button. state
+// is "", "copied" or "failed" (clipboard unavailable; the prompt
+// text is selected instead so Ctrl+C works).
+func CopyPromptButtonLabel(paired bool, state string) string {
+	switch state {
+	case "copied":
+		return "Copied ✓ — paste it to Muse"
+	case "failed":
+		return "Copy failed — text selected, Ctrl+C"
+	}
+	if paired {
+		return "Copy update prompt for Muse"
+	}
+	return "Copy prompt for Muse"
 }
 
 // ClockSkewWarning returns a warning when local time differs from a

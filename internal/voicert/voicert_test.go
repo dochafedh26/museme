@@ -74,6 +74,68 @@ func TestSpeakingCancelAndExpiryCleanup(t *testing.T) {
 // Regression: listener re-arm must not replay. after=<last seq>
 // holds for new events only; after=+inf timeout=0 is the
 // client's -after latest probe returning current seq instantly.
+// v1.2.2: speaking prewarm, partial intent hint, latency stamps,
+// and an idempotent repeated final (same seq/inbox id, deduped,
+// nothing appended, nobody re-woken).
+func TestFinalDedupeLatencyAndPrewarm(t *testing.T) {
+	s := NewStore()
+	base := time.Now().UTC().Add(-10 * time.Second)
+	speakingAt := base
+	partialAt := base.Add(2 * time.Second)
+	finalAt := base.Add(5 * time.Second)
+	heardAt := finalAt.Add(120 * time.Millisecond)
+
+	ev := s.Publish(Event{Type: "speaking", SessionID: "lat1",
+		At: speakingAt, Latency: Latency{SpeakingAt: &speakingAt}})
+	if !ev.Prewarm || ev.Prepare != "prewarm" || ev.SpeakingAt == nil {
+		t.Fatalf("speaking must carry prewarm+speaking_at: %+v", ev)
+	}
+	ev = s.Publish(Event{Type: "partial", SessionID: "lat1",
+		Transcript: "open face", At: partialAt,
+		Latency: Latency{PartialAt: &partialAt, IntentHint: "launch", IntentTarget: "face"}})
+	if ev.IntentHint != "launch" || ev.Prepare != "launch" || ev.IntentTarget != "face" || ev.PartialAt == nil {
+		t.Fatalf("partial hint/timing lost: %+v", ev)
+	}
+	final := s.Publish(Event{Type: "final", SessionID: "lat1",
+		Transcript: "open facebook app", At: finalAt.Add(50 * time.Millisecond),
+		Latency: Latency{
+			InboxID: "inbox1", FinalAt: &finalAt, HeardAckAt: &heardAt,
+			IntentHint: "launch", IntentTarget: "facebook",
+		}})
+	if final.Deduped || final.InboxID != "inbox1" {
+		t.Fatalf("first final: %+v", final)
+	}
+	if final.VoiceLatencyMs != 5000 || final.SpeakingToFinalMs != 5000 ||
+		final.PartialToFinalMs != 3000 || final.FinalToHeardAckMs != 120 {
+		t.Fatalf("latency ms wrong: %+v", final.Latency)
+	}
+	// Muse ack + reply stamp the stored final / last latency.
+	s.MarkAck("lat1", finalAt.Add(1*time.Second))
+	s.MarkReply("lat1", finalAt.Add(3*time.Second))
+	// Repeated final (tray retry): same seq, same inbox id,
+	// deduped, ack/reply latency visible, no new event.
+	dup := s.Publish(Event{Type: "final", SessionID: "lat1",
+		Transcript: "open facebook app", At: finalAt.Add(4 * time.Second)})
+	if !dup.Deduped || dup.Seq != final.Seq || dup.InboxID != "inbox1" {
+		t.Fatalf("repeat final not idempotent: %+v vs %+v", dup, final)
+	}
+	if dup.FinalToAckMs != 1000 || dup.FinalToReplyMs != 3000 ||
+		dup.SpeakingToReplyMs != 8000 {
+		t.Fatalf("ack/reply latency missing on deduped final: %+v", dup.Latency)
+	}
+	evs, seq, to := s.Wait(final.Seq, 20*time.Millisecond)
+	if !to || len(evs) != 0 || seq != final.Seq {
+		t.Fatalf("deduped final appended/re-woke: evs=%v seq=%d to=%v", evs, seq, to)
+	}
+	id, lat, ok := s.LastLatency()
+	if !ok || id != "lat1" || lat.InboxID != "inbox1" || lat.ReplyAt == nil {
+		t.Fatalf("last latency: %q %+v %v", id, lat, ok)
+	}
+	if s.Speaking() {
+		t.Fatal("final must clear speaking")
+	}
+}
+
 func TestWaitCursorNoReplayAndLatestProbe(t *testing.T) {
 	s := NewStore()
 	for i := 0; i < 3; i++ {

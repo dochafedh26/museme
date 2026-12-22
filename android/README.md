@@ -1,4 +1,4 @@
-# MuseME for Android — v0.4.1 companion + screen control + realtime free-form voice + flexible approval
+# MuseME for Android — v0.4.4 companion + screen control + realtime free-form voice + flexible approval
 
 Let your Muse work on your phone too — over your private tailnet, with
 your consent. This is the Tier 1 companion plus Tier 2 screen
@@ -46,7 +46,7 @@ No notification access and no shell yet (later tiers).
   - `POST /v1/pair` → unsigned, token + consent (above)
   - `GET /v1/status` and `GET /v1/device` → same merged payload:
     `hostname` (model), `platform: "android"`, `android_version`,
-    `version: "0.4.1"`, `mode`, `paused`, `paired`,
+    `version: "0.4.4"`, `mode`, `paused`, `paired`,
     `capabilities` map, `battery_percent`, `roots` (shared-folder
     name or `[]`), plus a `device` object. Works while paused.
   - `POST /v1/fs/list|read|write` → scoped to the SAF folder the user
@@ -295,16 +295,26 @@ are never worked around. No control while the screen is locked —
 the lock is never bypassed.
 
 
-## Voice push-to-talk (realtime session + free-form voice inbox, v0.4.1)
+## Voice push-to-talk (realtime session + free-form voice inbox, v0.4.4)
 
 Hold the voice button (or tap, speak, tap again) and **talk
 naturally, like to a human** — English, French or Arabic
 (dialect as transcribed) in the pinned language. There is no
 command list to memorize and no "I don't know this command":
 
+- **Instant local ack (v0.4.4)**: pressing the voice button
+  acknowledges immediately on the phone (listening/sent state)
+  and fires the speaking alert that wakes/prewarms Muse while
+  you are still talking — you never talk into silence while
+  Muse wakes. The local ack is not Muse working, not consent
+  and not execution.
 - **Local fast-path only**: "status", "pause agent" and "stop
   screen control" (and their FR/AR forms) run instantly on the
-  phone.
+  phone. Everything else — including a simple "open <app>",
+  which Muse fast-paths by launching the package already
+  known/confirmed on this phone, with no screenshot/discovery
+  detour — is executed by Muse from the final transcript,
+  through the normal consent gates.
 - **Everything else is forwarded to your paired Muse** through
   the on-device **voice inbox**: the app shows
   `Sent to Muse: "<transcript>"`, Muse polls the inbox,
@@ -346,7 +356,7 @@ blocks it; `status` reports `pending_voice`, `voice_working`,
   created_at, expires_at, reply?}`;
   `pending → working → replied → deleted`.
 
-Realtime voice session (v0.4.1) sits in front of the inbox:
+Realtime voice session (v0.4.4) sits in front of the inbox:
 push-to-talk start **immediately** creates a speaking session —
 the speaking alert — so Muse sees `speaking_alert: true` plus
 the `voice_session` object on its next `GET /v1/status` poll
@@ -372,10 +382,21 @@ the device for speech, and a missing TTS voice stays silent.
 Audio is captured and transcribed on this phone only; only
 transcript text reaches the session store, memory-only, capped
 at 2000 chars, 30-minute expiry, audit length + SHA-256 only.
-The alert/partials are **poll-based** (status / session GET):
-there is no push channel to Muse, so alert latency is Muse's
-poll interval. Whisper partials are best-effort and may lag or
-revise; the final transcript is authoritative.
+Muse receives the alert/partials/final through the held
+`GET /v1/voice/wait` long-poll (status / session GET remain as
+fallbacks): the **speaking** event wakes and prewarms Muse,
+partials let it prepare the likely intent with no side
+effects, and only the **final** transcript is executed.
+Duplicate events/retries for one session are deduped to a
+single execution, and each stage (speaking / first partial /
+final / Muse ack / reply) is timestamped so latency can be
+attributed (phone, tailnet, Muse waking, execution). Honest
+limit: there is no direct push-wake endpoint a phone can call
+on Muse, so prewarm overlaps Muse's wake with your speech but
+cannot eliminate it — a very short utterance can finish before
+Muse is ready, and the instant local ack covers that gap.
+Whisper partials are best-effort and may lag or revise; the
+final transcript is authoritative.
 
 Voice session protocol (signed, pause blocks the session
 endpoints; on-device push-to-talk writes the same store

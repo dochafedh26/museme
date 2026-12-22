@@ -179,3 +179,33 @@ func TestFastPathOnlyStopPauseStatus(t *testing.T) {
 		t.Error("low-confidence pause took fast-path")
 	}
 }
+
+// v1.2.2 prepare-only intent hints: partial launch classification
+// without executing anything; forbidden/free-form get no hint.
+func TestIntentHintPrepareOnly(t *testing.T) {
+	cases := []struct {
+		say, kind, app, target string
+	}{
+		{"open face", "launch", "", "face"},
+		{"open facebook app", "launch", "", "facebook"},
+		{"open the facebook app", "launch", "", "facebook"},
+		{"open VS Code and run the tests", "launch", "vscode", "vscode"},
+		{"ouvre navigateur", "launch", "browser", "browser"},
+		{"افتح الإعدادات", "launch", "settings", "settings"},
+		{"open", "launch", "", ""},
+		{"status", "status", "", ""},
+		{"pause", "pause", "", ""},
+		{"start screen control", "start_control", "", ""},
+		{"approve this", "", "", ""},
+		{"delete the file", "", "", ""},
+		{"ya Muse chouf el ecran", "", "", ""},
+		{"", "", "", ""},
+	}
+	for _, c := range cases {
+		h := IntentHint(c.say)
+		if h.Kind != c.kind || h.App != c.app || h.Target != c.target {
+			t.Errorf("IntentHint(%q) = %+v, want kind=%q app=%q target=%q",
+				c.say, h, c.kind, c.app, c.target)
+		}
+	}
+}

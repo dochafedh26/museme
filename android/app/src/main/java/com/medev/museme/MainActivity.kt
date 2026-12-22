@@ -989,6 +989,13 @@ class MainActivity : Activity() {
         }
 
         override fun onFinal(text: String, confidence: Float?) {
+            // Instant local ack (v0.4.4), before routing/queueing
+            // and long before Muse acks/replies over the
+            // network: the user sees "Muse heard you" now.
+            // VoiceController posts the same ack as a
+            // notification for the backgrounded case.
+            voiceStatusView.text = "Muse heard you…"
+            toast(VoiceRealtime.LOCAL_ACK_TEXT)
             updateVoiceCard()
             if (isFinishing || isDestroyed) return
             // Free-form voice (v0.4.0): only obvious status/pause/
@@ -1001,20 +1008,32 @@ class MainActivity : Activity() {
                 }
                 is VoiceRouter.Route.FastPath -> {
                     voiceStatusView.text =
-                        "Heard: \"$text\"\n${route.intent.description}"
+                        "Muse heard you: \"$text\"\n" +
+                            route.intent.description
                     runVoiceIntent(route.intent, text)
                 }
                 is VoiceRouter.Route.Forward -> {
                     val language = Prefs.effectiveVoiceLanguage(
                         this@MainActivity,
                     )
-                    val item = VoiceInbox.enqueue(
+                    // Exactly once per session_id (v0.4.4): if an
+                    // HTTP final already queued this utterance,
+                    // enqueueOnce returns that item instead of a
+                    // duplicate; latency stamps + intent hint are
+                    // copied from the realtime session.
+                    val realtimeId = VoiceSession.currentRealtimeId
+                    val session = realtimeId?.let {
+                        VoiceRealtime.get(this@MainActivity, it)
+                    }
+                    val queued = VoiceInbox.enqueueOnce(
                         this@MainActivity, route.transcript, language,
                         confidence, "android_voice",
+                        sessionId = realtimeId, session = session,
                     )
+                    val item = queued?.first
+                    val created = queued?.second == true
                     // Link final -> inbox so reply/cancel update
                     // the realtime session too (v0.4.1).
-                    val realtimeId = VoiceSession.currentRealtimeId
                     if (item != null && realtimeId != null) {
                         VoiceRealtime.linkInbox(
                             this@MainActivity, realtimeId, item.id,
@@ -1022,14 +1041,21 @@ class MainActivity : Activity() {
                     }
                     VoiceExecutor.audit(
                         this@MainActivity, "forwarded_to_muse", text,
-                        if (item != null) {
-                            "queued id=${item.id}"
-                        } else {
-                            "queue refused"
+                        when {
+                            item == null -> "queue refused"
+                            created -> "queued id=${item.id} " +
+                                "session_id=${realtimeId ?: ""}"
+                            else -> "duplicate final suppressed " +
+                                "id=${item.id} " +
+                                "session_id=${realtimeId ?: ""}"
                         },
                     )
                     val caveat = when {
                         item == null -> "Could not queue it — try again."
+                        item.status == VoiceItemState.WORKING ->
+                            "Muse is working on it…"
+                        item.status == VoiceItemState.REPLIED ->
+                            "Muse already replied — see below."
                         !Prefs.isPaired(this@MainActivity) ->
                             "No Muse is paired yet; it will wait here " +
                                 "for 30 minutes."
@@ -1044,8 +1070,7 @@ class MainActivity : Activity() {
                                 "here and as a notification."
                     }
                     voiceStatusView.text =
-                        "Sent to Muse: \"${route.transcript}\"\n$caveat"
-                    toast("Sent to Muse")
+                        "Muse heard you: \"${route.transcript}\"\n$caveat"
                     voiceInboxSignature = ""
                 }
             }

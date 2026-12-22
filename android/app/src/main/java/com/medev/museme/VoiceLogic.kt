@@ -1,5 +1,6 @@
 package com.medev.museme
 
+import org.json.JSONObject
 import java.text.Normalizer
 import java.util.Locale
 
@@ -135,6 +136,120 @@ object VoiceAudit {
     fun detail(intentName: String, transcript: String): String =
         "intent=$intentName transcript_len=${transcript.length} " +
             "transcript_sha256=${Proto.sha256Hex(transcript.toByteArray(Charsets.UTF_8))}"
+}
+
+/**
+ * Partial intent hint (v0.4.4): metadata ONLY, derived from a
+ * partial transcript that already looks like a simple launch
+ * ("open Facebook", "ouvre Chrome", "افتح الكاميرا"). It lets
+ * the paired Muse prepare while the user finishes speaking.
+ * It is NEVER executed on-device, never resolves a package,
+ * never shows/approves consent, and is superseded by the final
+ * transcript, which Muse interprets like any free-form voice.
+ */
+data class VoiceIntentHint(
+    val kind: String = "launch_app",
+    val target: String,
+    val source: String = "partial",
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("kind", kind)
+        .put("target", target)
+        .put("source", source)
+        .put("executable", false)
+        .put("requires_final", true)
+}
+
+object VoiceIntentHintLogic {
+    private val LAUNCH_VERBS = setOf(
+        "open", "launch", "start",
+        "ouvre", "ouvrir", "lance", "lancer", "demarre", "demarrer",
+        // Normalized Arabic (see VoiceParser.Normalized).
+        "افتح", "شغل", "ابدا",
+    )
+    private val LEADING_FILLERS = setOf(
+        "please", "muse", "museme", "medev", "s", "il", "te", "plait",
+    )
+    private val ARTICLES = setOf(
+        "the", "a", "an", "le", "la", "les", "un", "une", "l",
+        "app", "application", "ال",
+    )
+    private val TRAILING_NOISE = setOf("app", "application", "تطبيق")
+    private val BLOCKED = setOf(
+        // Negation / compound / control / forbidden: no hint.
+        "don", "t", "do", "not", "never", "ne", "pas", "لا", "لن",
+        "and", "et", "و", "then", "puis",
+        "control", "controle", "screen", "ecran", "تحكم", "التحكم",
+        "شاشه", "الشاشه",
+        "delete", "remove", "approve", "allow", "grant", "install",
+        "uninstall", "unlock", "supprime", "approuve", "احذف", "وافق",
+    )
+
+    /**
+     * Simple launch only: [filler] verb + 1..3-word target and
+     * nothing else. Anything longer/compound/negated returns
+     * null, so a partial that grows into a sentence drops the
+     * hint instead of pointing Muse at the wrong app.
+     */
+    fun fromPartial(partial: String): VoiceIntentHint? {
+        val clean = partial.trim().trim('.', '!', '?', '؟')
+        if (clean.isEmpty() || clean.length > 80) return null
+        val norm = VoiceParser.Normalized.of(clean).trimmed()
+        val normWords = norm.text.split(' ').filter { it.isNotEmpty() }
+        if (normWords.size < 2 || normWords.any { it in BLOCKED }) {
+            return null
+        }
+        var verbIndex = 0
+        while (verbIndex < normWords.size &&
+            normWords[verbIndex] in LEADING_FILLERS
+        ) {
+            verbIndex++
+        }
+        if (verbIndex >= normWords.size ||
+            normWords[verbIndex] !in LAUNCH_VERBS
+        ) {
+            return null
+        }
+        var targetStart = verbIndex + 1
+        var targetWords = normWords.drop(targetStart)
+        while (targetWords.isNotEmpty() &&
+            targetWords.first() in ARTICLES
+        ) {
+            targetWords = targetWords.drop(1)
+            targetStart++
+        }
+        while (targetWords.isNotEmpty() &&
+            targetWords.last() in TRAILING_NOISE
+        ) {
+            targetWords = targetWords.dropLast(1)
+        }
+        if (targetWords.isEmpty() || targetWords.size > 3) return null
+        if (targetWords.any { word ->
+                word.length > 30 ||
+                    !word.all { it.isLetterOrDigit() }
+            }
+        ) {
+            return null
+        }
+        // Target as spoken (case/accents kept) when the word
+        // count still lines up; normalized form otherwise
+        // (e.g. "l'appareil" splits into two normalized words).
+        val spokenWords = clean.split(Regex("\\s+"))
+            .map { it.trim('.', ',', '!', '?', '؟', '"', '\'') }
+            .filter { it.isNotEmpty() }
+        val target = if (spokenWords.size == normWords.size) {
+            // Same start offset; trailing noise already excluded
+            // by targetWords size (not takeLast: "Facebook app"
+            // must yield "Facebook", not "app").
+            spokenWords.subList(
+                targetStart, targetStart + targetWords.size,
+            ).joinToString(" ")
+        } else {
+            targetWords.joinToString(" ")
+        }
+        if (target.isBlank() || target.length > 60) return null
+        return VoiceIntentHint(target = target)
+    }
 }
 
 object VoiceParser {

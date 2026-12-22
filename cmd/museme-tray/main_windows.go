@@ -418,6 +418,12 @@ func pollLoop() {
 				st.rulesCount = int(n)
 			}
 			st.rulesLastUsed, _ = status["rules_last_used_at"].(string)
+			if n, ok := status["pending_voice"].(float64); ok {
+				st.voicePending = int(n)
+			}
+			if n, ok := status["voice_working"].(float64); ok {
+				st.voiceWorking = int(n)
+			}
 			st.roots = nil
 			if roots, ok := status["roots"].([]any); ok {
 				for _, r := range roots {
@@ -457,7 +463,14 @@ func pollLoop() {
 			if tick%10 == 1 {
 				go refreshRules()
 			}
-			if tick%4 == 2 {
+			// Reply latency (1.2.3): while a voice request is
+			// pending/working, poll replies every tick (~500ms)
+			// so Muse's reply balloon lands ~1.5s sooner; idle
+			// stays at the old ~2s cadence.
+			st.mu.Lock()
+			voiceBusy := st.voicePending > 0 || st.voiceWorking > 0
+			st.mu.Unlock()
+			if voiceBusy || tick%4 == 2 {
 				go pollVoiceReplies()
 			}
 		}
@@ -1308,6 +1321,7 @@ const (
 	menuVoiceLangEN
 	menuVoiceLangFR
 	menuVoiceLangAR
+	menuChangeFolder
 )
 
 // menuRuleBase starts the dynamic per-rule revoke item IDs.
@@ -1645,8 +1659,10 @@ func showMenu() {
 	appendMenu(menu, mfSeparator, 0, "")
 	if len(roots) > 0 {
 		appendMenu(menu, mfString, menuOpenFolder, "Open "+roots[0])
+		appendMenu(menu, mfString, menuChangeFolder, "Change shared folder...")
 	} else {
 		appendMenu(menu, mfString|mfGrayed, menuOpenFolder, "Open workspace folder (none configured)")
+		appendMenu(menu, mfString, menuChangeFolder, "Change shared folder...")
 	}
 	if auditPath != "" {
 		appendMenu(menu, mfString, menuOpenAudit, "Open audit log")
@@ -1774,6 +1790,8 @@ func handleCommand(id uintptr) {
 		if len(roots) > 0 {
 			shellOpen(roots[0])
 		}
+	case menuChangeFolder:
+		go changeSharedFolder()
 	case menuOpenAudit:
 		st.mu.Lock()
 		auditPath := st.auditPath

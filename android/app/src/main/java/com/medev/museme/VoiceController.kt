@@ -52,13 +52,19 @@ import android.speech.SpeechRecognizer
  * growing-window partials on a side thread; system-recognizer
  * partials), a 2 s heartbeat keeps the alert alive, and the
  * final transcript lands in the session store + the existing
- * voice inbox (ack/reply fallback). Voice is input only: it can
- * never approve a consent card.
+ * voice inbox (ack/reply fallback). On final the user gets an
+ * instant local ack — "Muse heard you" in-app (MainActivity)
+ * and as a notification here, replacing the listening one,
+ * before Muse acks/replies over the network (v0.4.4). A final
+ * is delivered to the listener at most once per realtime
+ * session_id, however many times an engine repeats it.
+ * Voice is input only: it can never approve a consent card.
  */
 object VoiceSession {
     const val TIMEOUT_MS = 10_000L
     private const val FINISH_GRACE_MS = 3_000L
     private const val CHANNEL_VOICE = "voice"
+    private const val CHANNEL_HEARD = "voice_heard"
     private const val NOTIFICATION_ID = 1002
     const val ACTION_CANCEL = "com.medev.museme.action.VOICE_CANCEL"
 
@@ -98,6 +104,11 @@ object VoiceSession {
 
     val currentRealtimeId: String? get() = realtimeId
 
+    /** Realtime session whose final was already delivered to
+     *  the listener + acked locally (duplicate-final guard). */
+    @Volatile
+    private var finalDeliveredRealtimeId: String? = null
+
     @Volatile
     private var partialInFlight = false
 
@@ -117,10 +128,41 @@ object VoiceSession {
         VoiceRealtime.partial(ctx, id, null, text)
     }
 
-    private fun realtimeFinal(text: String, confidence: Float?) {
-        val ctx = appCtx ?: return
-        val id = realtimeId ?: return
-        VoiceRealtime.final(ctx, id, null, text, confidence)
+    /**
+     * Deliver a final exactly once per realtime session_id
+     * (v0.4.4): stamp the session final + local ack, post the
+     * instant "Muse heard you" notification, then hand the
+     * transcript to MainActivity (which queues it deduped by
+     * session_id). A repeat final for the same session — or a
+     * final for a cancelled/errored session — delivers nothing
+     * and acks nothing. Main thread only.
+     */
+    private fun deliverFinal(
+        ctx: Context?,
+        text: String,
+        confidence: Float?,
+    ) {
+        val id = realtimeId
+        if (id != null && id == finalDeliveredRealtimeId) return
+        val l = listener
+        if (ctx != null && id != null) {
+            // Null = cancelled/error/expired: not heard, no ack.
+            VoiceRealtime.final(ctx, id, null, text, confidence)
+                ?: run {
+                    cleanup(ctx)
+                    l?.onError(
+                        "That voice session was cancelled. " +
+                            "Nothing was done.",
+                    )
+                    return
+                }
+            finalDeliveredRealtimeId = id
+            showHeardNotification(ctx)
+        }
+        // Keep the heard notification: cleanup must not cancel
+        // the ack it just replaced the listening notice with.
+        cleanup(ctx, cancelNotification = false)
+        l?.onFinal(text, confidence)
     }
 
     private fun realtimeCancel() {
@@ -236,6 +278,7 @@ object VoiceSession {
             app, Prefs.effectiveVoiceLanguage(app),
         ) ?: return "Already listening."
         realtimeId = record.id
+        finalDeliveredRealtimeId = null
         partialInFlight = false
         val error = when (selected) {
             VoiceEngine.WHISPER -> startWhisper(app, newListener)
@@ -336,7 +379,10 @@ object VoiceSession {
         l?.onError("Listening timed out after 10 seconds. Nothing was done.")
     }
 
-    private fun cleanup(ctx: Context?) {
+    private fun cleanup(
+        ctx: Context?,
+        cancelNotification: Boolean = true,
+    ) {
         handler.removeCallbacks(heartbeat)
         phase = Phase.IDLE
         sessionEngine = VoiceEngine.NONE
@@ -348,7 +394,9 @@ object VoiceSession {
         }
         recognizer = null
         listener = null
-        if (ctx != null) cancelListeningNotification(ctx)
+        if (ctx != null && cancelNotification) {
+            cancelListeningNotification(ctx)
+        }
     }
 
     // --- Bundled whisper engine ---------------------------------------
@@ -586,9 +634,7 @@ object VoiceSession {
                 cleanup(app)
                 l?.onError("I didn't hear a command. Nothing was done.")
             } else {
-                realtimeFinal(text, null)
-                cleanup(app)
-                l?.onFinal(text, null)
+                deliverFinal(app, text, null)
             }
         }
     }
@@ -682,9 +728,7 @@ object VoiceSession {
                 cleanup(ctx)
                 l?.onError("I didn't hear a command. Nothing was done.")
             } else {
-                realtimeFinal(text, scores?.firstOrNull())
-                cleanup(ctx)
-                l?.onFinal(text, scores?.firstOrNull())
+                deliverFinal(ctx, text, scores?.firstOrNull())
             }
         }
 
@@ -788,6 +832,53 @@ object VoiceSession {
             nm.notify(NOTIFICATION_ID, notification)
         } catch (e: SecurityException) {
             // POST_NOTIFICATIONS denied: in-app card still shows state.
+        }
+    }
+
+    /**
+     * Instant local ack (v0.4.4): posted the moment the final
+     * transcript lands, replacing the listening notification
+     * (same id), so the user knows Muse heard them even if
+     * the app is backgrounded and the network reply is slow.
+     * No transcript in the notification (lock-screen privacy).
+     */
+    private fun showHeardNotification(ctx: Context) {
+        val nm = ctx.getSystemService(NotificationManager::class.java)
+            ?: return
+        if (nm.getNotificationChannel(CHANNEL_HEARD) == null) {
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_HEARD, "Muse heard you",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply {
+                    description = "Instant local acknowledgement " +
+                        "when push-to-talk finishes"
+                    setShowBadge(false)
+                },
+            )
+        }
+        val openPi = PendingIntent.getActivity(
+            ctx, 12,
+            Intent(ctx, MainActivity::class.java)
+                .addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                ),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = Notification.Builder(ctx, CHANNEL_HEARD)
+            .setSmallIcon(R.drawable.ic_stat_museme)
+            .setContentTitle(VoiceRealtime.LOCAL_ACK_TEXT)
+            .setContentText("Working on it — Muse's reply will appear here.")
+            .setContentIntent(openPi)
+            .setAutoCancel(true)
+            .setOnlyAlertOnce(true)
+            .setTimeoutAfter(30_000L)
+            .build()
+        try {
+            nm.notify(NOTIFICATION_ID, notification)
+        } catch (e: SecurityException) {
+            // POST_NOTIFICATIONS denied: in-app ack still shows.
         }
     }
 

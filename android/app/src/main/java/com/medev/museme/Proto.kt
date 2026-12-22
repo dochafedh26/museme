@@ -23,7 +23,7 @@ object Proto {
     /** Accepted clock drift for signed requests, seconds (Go: MaxClockSkew). */
     const val MAX_CLOCK_SKEW_SEC = 120L
 
-    const val VERSION = "0.4.3"
+    const val VERSION = "0.4.4"
     const val PORT = 8765
 
     fun sha256(data: ByteArray): ByteArray =
