@@ -23,7 +23,10 @@ object Proto {
     /** Accepted clock drift for signed requests, seconds (Go: MaxClockSkew). */
     const val MAX_CLOCK_SKEW_SEC = 120L
 
-    const val VERSION = "0.5.0"
+    /** App version, single-sourced from versionName in app/build.gradle.kts
+     *  via the generated BuildConfig (manual build generates it too).
+     *  Never hardcode a version string here. */
+    val VERSION: String = BuildConfig.VERSION_NAME
     const val PORT = 8765
 
     fun sha256(data: ByteArray): ByteArray =

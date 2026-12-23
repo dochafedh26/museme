@@ -628,7 +628,7 @@ func overlayTick() {
 
 	c := newCanvas(pillW, pillH)
 	if c != nil {
-		c.roundedRect(0, 0, pillW, pillH, pillH/2, 26, 26, 30, 238)
+		c.roundedRect(0, 0, pillW, pillH, pillH/2, 11, 33, 56, 238)
 		c.ring(30, pillH/2, 13, 1.5, col.r, col.g, col.b, 90)
 		dotR := 6 + 1.6*math.Sin(float64(now.UnixMilli())/700*2*math.Pi)
 		if paused {
@@ -651,14 +651,14 @@ func overlayTick() {
 			c.text(main, 54, 0, 360, pillH, 19, true, 255, 255, 255, false, false)
 		} else {
 			c.text(main, 54, 6, 360, 30, 18, true, 255, 255, 255, false, false)
-			c.text(sub, 54, 34, 360, 26, 15, false, 190, 190, 200, false, false)
+			c.text(sub, 54, 34, 360, 26, 15, false, 169, 194, 216, false, false)
 		}
 		remain := time.Until(until)
 		if remain < 0 {
 			remain = 0
 		}
 		count := fmt.Sprintf("%d:%02d", int(remain.Minutes()), int(remain.Seconds())%60)
-		cr, cg, cb := uint8(200), uint8(200), uint8(210)
+		cr, cg, cb := uint8(210), uint8(228), uint8(245)
 		if remain < 30*time.Second {
 			cr, cg, cb = 255, 90, 80
 		}
@@ -766,7 +766,7 @@ func renderCapsule(view activity.View, hasView bool, cursorX, cursorY, sw, sh in
 	defer c.close()
 	// Accent border + dark body.
 	c.roundedRect(0, 0, capW, capsuleH, capsuleH/2, col.r, col.g, col.b, 210)
-	c.roundedRect(2, 2, capW-2, capsuleH-2, capsuleH/2-2, 26, 26, 30, 242)
+	c.roundedRect(2, 2, capW-2, capsuleH-2, capsuleH/2-2, 11, 33, 56, 242)
 	// Spinner: fading dot trail, amber while paused (col carries it).
 	for i := 0; i < activity.SpinnerDots; i++ {
 		angle, alpha := activity.SpinnerDot(i, now)

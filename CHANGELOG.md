@@ -4,6 +4,13 @@ All notable changes to MuseME are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.2 / Android v0.5.2 alpha] — 2026-12-23
+
+Theme A navy/cyan glass across Android home/consent and Windows
+consent, Setup and tray overlay; blue-to-cyan primary actions,
+red reserved for danger/control. Includes the Android version-label
+fix (single source of truth from Gradle versionName).
+
 ## [1.3.1 / Android v0.5.1 alpha] — 2026-12-23
 
 Consent popup redesign: compact professional card on Windows and

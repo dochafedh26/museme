@@ -154,17 +154,17 @@ func (c rgb) colorRef() uintptr {
 }
 
 var (
-	colCard   = rgb{30, 30, 34}
-	colPanel  = rgb{38, 38, 44}
-	colCode   = rgb{18, 18, 21}
+	colCard   = rgb{7, 17, 31}
+	colPanel  = rgb{11, 33, 56}
+	colCode   = rgb{5, 13, 24}
 	colAccent = rgb{10, 132, 255}
-	colText   = rgb{240, 240, 245}
-	colMuted  = rgb{168, 168, 180}
-	colFaint  = rgb{120, 120, 132}
-	colGreen  = rgb{48, 209, 88}
+	colText   = rgb{242, 248, 255}
+	colMuted  = rgb{169, 194, 216}
+	colFaint  = rgb{125, 155, 184}
+	colGreen  = rgb{52, 211, 153}
 	colRed    = rgb{255, 69, 58}
-	colAmber  = rgb{255, 159, 10}
-	colBorder = rgb{58, 58, 66}
+	colAmber  = rgb{245, 181, 68}
+	colBorder = rgb{36, 91, 134}
 )
 
 type page int
@@ -1211,7 +1211,7 @@ func (w *wizard) paintButton(c canvas, b button) {
 		if b.primary {
 			fill = rgb{38, 150, 255}
 		} else if !b.danger {
-			fill = rgb{48, 48, 56}
+			fill = rgb{23, 58, 92}
 		}
 	}
 	if w.pressed == b.id && b.enabled {

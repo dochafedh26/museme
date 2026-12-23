@@ -11,8 +11,14 @@ android {
         applicationId = "com.medev.museme"
         minSdk = 30
         targetSdk = 35
-        versionCode = 21
-        versionName = "0.5.1"
+        versionCode = 22
+        versionName = "0.5.2"
+    }
+
+    buildFeatures {
+        // Single source of truth for the app version: versionName above.
+        // Proto.VERSION reads BuildConfig.VERSION_NAME; never hardcode it.
+        buildConfig = true
     }
 
     buildTypes {

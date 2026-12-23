@@ -344,7 +344,7 @@ object ControlOverlay {
         val bg = GradientDrawable()
         bg.shape = GradientDrawable.RECTANGLE
         bg.cornerRadius = metrics.pillCornerRadiusPx
-        bg.setColor(Color.parseColor("#E61E1E1E"))
+        bg.setColor(Color.parseColor("#E60B2138"))
         bg.setStroke(Ui.dp(ctx, 2), Ui.ACCENT)
         pill.background = bg
         val pad = Ui.dp(ctx, 12)
@@ -405,7 +405,7 @@ object ControlOverlay {
         val capsuleBackground = GradientDrawable()
         capsuleBackground.shape = GradientDrawable.RECTANGLE
         capsuleBackground.cornerRadius = Ui.dp(ctx, 999).toFloat()
-        capsuleBackground.setColor(Color.parseColor("#E61E1E1E"))
+        capsuleBackground.setColor(Color.parseColor("#E60B2138"))
         capsuleBackground.setStroke(Ui.dp(ctx, 1), Ui.ACCENT)
         capsule.background = capsuleBackground
         capsule.setPadding(Ui.dp(ctx, 12), Ui.dp(ctx, 7), Ui.dp(ctx, 14), Ui.dp(ctx, 7))

@@ -35,6 +35,20 @@ grep -q 'uses-sdk' "$WORK/AndroidManifest.xml" || \
   --min-sdk-version 30 --target-sdk-version 35 \
   "$WORK/compiled/res.zip"
 
+# BuildConfig from the same gradle versionName/versionCode (single source
+# of truth; Proto.VERSION reads BuildConfig.VERSION_NAME)
+mkdir -p "$WORK/gen/com/medev/museme"
+cat > "$WORK/gen/com/medev/museme/BuildConfig.kt" <<EOF
+package com.medev.museme
+
+object BuildConfig {
+    const val APPLICATION_ID = "com.medev.museme"
+    const val BUILD_TYPE = "debug"
+    const val VERSION_CODE = $VC
+    const val VERSION_NAME = "$VN"
+}
+EOF
+
 # Kotlin compile (app)
 "$JAVA_HOME/bin/java" -cp "$DEPS/kotlin-compiler-embeddable-2.0.21.jar:$DEPS/kotlin-stdlib-2.0.21.jar:$DEPS/trove4j-1.0.20200330.jar:$DEPS/kotlinx-coroutines-core-jvm-1.6.4.jar:$DEPS/annotations-13.0.jar" \
   org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \

@@ -1,12 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.MuseME" parent="@android:style/Theme.Material.NoActionBar">
-        <item name="android:windowBackground">#121212</item>
-        <item name="android:statusBarColor">#121212</item>
-        <item name="android:navigationBarColor">#121212</item>
-        <item name="android:textColorPrimary">#F2F2F2</item>
-        <item name="android:textColorSecondary">#A8A8A8</item>
-        <item name="android:colorAccent">#FF3B30</item>
+        <item name="android:windowBackground">#07111F</item>
+        <item name="android:statusBarColor">#07111F</item>
+        <item name="android:navigationBarColor">#07111F</item>
+        <item name="android:textColorPrimary">#F2F8FF</item>
+        <item name="android:textColorSecondary">#A9C2D8</item>
+        <item name="android:colorAccent">#22D3EE</item>
     </style>
 
     <!-- MediaProjection consent trampoline: invisible, the system

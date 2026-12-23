@@ -108,11 +108,11 @@ type promptSpec struct {
 }
 
 var (
-	colBlue  = rgb{201, 162, 107} // warm sand (info accent)
-	colCard  = rgb{38, 34, 29}
-	colCode  = rgb{30, 26, 22}
-	colMuted = rgb{196, 181, 161}
-	colFaint = rgb{168, 152, 132}
+	colBlue  = rgb{34, 211, 238} // Theme A cyan (info accent)
+	colCard  = rgb{11, 33, 56}
+	colCode  = rgb{5, 13, 24}
+	colMuted = rgb{169, 194, 216}
+	colFaint = rgb{125, 155, 184}
 )
 
 // --- Prompt UI thread + watchdog (stuck-popup fix) ---------------------------
@@ -749,7 +749,7 @@ func (p *promptState) render() {
 		c.roundedRect(m-i, m-i+p.s(8), m+cardW+i, m+cardH+i+p.s(8), p.s(20)+i, 0, 0, 0, uint8(12))
 	}
 	c.roundedRect(m, m, m+cardW, m+cardH, p.s(20), colCard.r, colCard.g, colCard.b, 255)
-	border := rgb{69, 60, 50}
+	border := rgb{36, 91, 134}
 	for x := m + p.s(20); x < m+cardW-p.s(20); x++ {
 		c.setPx(x, m, border.r, border.g, border.b, 255)
 		c.setPx(x, m+cardH-1, border.r, border.g, border.b, 255)
@@ -764,7 +764,7 @@ func (p *promptState) render() {
 	if time.Until(p.deadline) < 10*time.Second {
 		barCol = colRed
 	}
-	c.roundedRect(m+pad, m+p.s(8), m+cardW-pad, m+p.s(11), p.s(2), 58, 51, 43, 255)
+	c.roundedRect(m+pad, m+p.s(8), m+cardW-pad, m+p.s(11), p.s(2), 23, 50, 77, 255)
 	if frac > 0 {
 		c.roundedRect(m+pad, m+p.s(8), m+pad+int(float64(innerW)*frac), m+p.s(11), p.s(2), barCol.r, barCol.g, barCol.b, 255)
 	}
@@ -791,18 +791,18 @@ func (p *promptState) render() {
 	cd := popup.CountdownText(p.deadline, now)
 	pillW := p.s(64)
 	pillX := m + cardW - pad - pillW
-	c.roundedRect(pillX, y+p.s(4), pillX+pillW, y+p.s(34), p.s(15), 52, 46, 39, 255)
+	c.roundedRect(pillX, y+p.s(4), pillX+pillW, y+p.s(34), p.s(15), 16, 42, 68, 255)
 	c.textEx(cd, pillX, y+p.s(4), pillW, p.s(30), p.s(14), 600, "Segoe UI", colMuted.r, colMuted.g, colMuted.b, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix)
 	titleX := x + p.s(64)
 	titleW := pillX - titleX - p.s(12)
-	c.textEx(p.spec.title, titleX, y-p.s(2), titleW, p.s(30), p.s(20), 600, "Segoe UI", 244, 237, 227, dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
+	c.textEx(p.spec.title, titleX, y-p.s(2), titleW, p.s(30), p.s(20), 600, "Segoe UI", 242, 248, 255, dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
 	if p.spec.subtitle != "" && p.spec.subtitle != p.spec.title {
 		c.textEx(p.spec.subtitle, titleX, y+p.s(26), titleW, p.s(22), p.s(14), 400, "Segoe UI", colMuted.r, colMuted.g, colMuted.b, dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
 	}
 	y += p.s(48) + p.s(20)
 	if p.bodyText != "" {
 		lines := strings.Count(p.bodyText, "\n") + 1
-		c.textEx(p.bodyText, x, y, innerW, lines*p.s(22), p.s(15), 400, "Segoe UI", 238, 230, 218, dtWordBreak|dtNoPrefix)
+		c.textEx(p.bodyText, x, y, innerW, lines*p.s(22), p.s(15), 400, "Segoe UI", 226, 238, 250, dtWordBreak|dtNoPrefix)
 		y += lines*p.s(22) + p.s(14)
 	}
 	if p.spec.code != "" {
@@ -810,14 +810,14 @@ func (p *promptState) render() {
 		blockH := lines*p.s(20) + p.s(32)
 		c.roundedRect(x, y, x+innerW, y+blockH, p.s(14), colCode.r, colCode.g, colCode.b, 255)
 		c.roundedRect(x, y+p.s(12), x+p.s(3), y+blockH-p.s(12), p.s(2), acc.r, acc.g, acc.b, 255)
-		c.textEx(p.codeText, x+p.s(16), y+p.s(16), innerW-p.s(32), lines*p.s(20), p.s(13), 400, "Consolas", 232, 220, 200, dtWordBreak|dtNoPrefix)
+		c.textEx(p.codeText, x+p.s(16), y+p.s(16), innerW-p.s(32), lines*p.s(20), p.s(13), 400, "Consolas", 214, 234, 252, dtWordBreak|dtNoPrefix)
 		y += blockH + p.s(14)
 	}
 	for i, row := range p.spec.meta {
 		lines := p.metaLines[i]
 		h := p.metaHeight(lines)
 		c.textEx(strings.ToUpper(row.label), x, y, p.s(132), p.s(24), p.s(11), 600, "Segoe UI", colFaint.r, colFaint.g, colFaint.b, dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
-		c.textEx(strings.Join(lines, "\n"), x+p.s(140), y+p.s(2), innerW-p.s(140), h, p.s(13), 400, "Consolas", 234, 224, 208, dtWordBreak|dtNoPrefix)
+		c.textEx(strings.Join(lines, "\n"), x+p.s(140), y+p.s(2), innerW-p.s(140), h, p.s(13), 400, "Consolas", 220, 238, 252, dtWordBreak|dtNoPrefix)
 		y += h
 	}
 	if len(p.spec.meta) > 0 {
@@ -840,7 +840,7 @@ func (p *promptState) render() {
 			for i := 8; i >= 1; i-- {
 				c.roundedRect(x0-i, y0-i+p.s(4), x1+i, y1+i+p.s(4), p.s(14)+i, 0, 0, 0, uint8(16))
 			}
-			c.roundedRect(x0, y0, x1, y1, p.s(14), 48, 43, 37, 255)
+			c.roundedRect(x0, y0, x1, y1, p.s(14), 13, 39, 66, 255)
 			for i, b := range items {
 				p.renderButton(c, 100+i, b, now)
 			}
@@ -858,17 +858,17 @@ func (p *promptState) renderButton(c *canvas, idx int, b promptButton, now time.
 	acc := p.spec.accent
 	if b.small {
 		font := p.s(14)
-		bg := rgb{48, 43, 37}
+		bg := rgb{16, 42, 68}
 		if hover {
-			bg = rgb{62, 55, 47}
+			bg = rgb{23, 58, 92}
 		}
 		if pressed {
-			bg = rgb{40, 36, 31}
+			bg = rgb{11, 33, 56}
 		}
 		c.roundedRect(x0+p.s(6), y0+p.s(3), x1-p.s(6), y1-p.s(3), p.s(10), bg.r, bg.g, bg.b, 255)
-		tc := rgb{242, 235, 224}
+		tc := rgb{242, 248, 255}
 		if !b.enabled {
-			tc = rgb{150, 138, 122}
+			tc = rgb{125, 155, 184}
 		}
 		c.textEx(b.label, x0+p.s(18), y0, x1-x0-p.s(36), y1-y0, font, 500, "Segoe UI", tc.r, tc.g, tc.b, dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
 		return
@@ -896,21 +896,21 @@ func (p *promptState) renderButton(c *canvas, idx int, b promptButton, now time.
 			c.roundedRect(x0+p.s(10), y1-p.s(6), x0+p.s(10)+fw-p.s(20), y1-p.s(3), p.s(2), 255, 255, 255, 210)
 		}
 	} else {
-		bg := rgb{58, 52, 44}
+		bg := rgb{16, 42, 68}
 		if hover {
-			bg = rgb{70, 62, 52}
+			bg = rgb{23, 58, 92}
 		}
 		if pressed {
-			bg = rgb{50, 44, 38}
+			bg = rgb{11, 33, 56}
 		}
 		c.roundedRect(x0, y0, x1, y1, radius, bg.r, bg.g, bg.b, 255)
 	}
-	tc := rgb{244, 237, 227}
+	tc := rgb{242, 248, 255}
 	if b.approve && int(acc.r)+int(acc.g)+int(acc.b) > 420 {
-		tc = rgb{38, 34, 29} // dark text on sand/cream fill
+		tc = rgb{5, 13, 24} // dark text on bright cyan fill
 	}
 	if b.approve && guard < 1 {
-		tc = rgb{214, 202, 186}
+		tc = rgb{190, 220, 244}
 	}
 	labelW := x1 - x0
 	if p.spec.flexible {
@@ -925,7 +925,7 @@ func (p *promptState) renderButton(c *canvas, idx int, b promptButton, now time.
 		c.textEx("▾", div, y0, p.s(44), y1-y0, p.s(15), 600, "Segoe UI", tc.r, tc.g, tc.b, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix)
 	}
 	if p.focus == idx {
-		fc := rgb{224, 196, 150}
+		fc := rgb{34, 211, 238}
 		for x := x0 - p.s(3); x < x1+p.s(3); x++ {
 			c.setPx(x, y0-p.s(3), fc.r, fc.g, fc.b, 255)
 			c.setPx(x, y1+p.s(2), fc.r, fc.g, fc.b, 255)

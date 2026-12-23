@@ -1,4 +1,4 @@
-# MuseME for Android — v0.5.0 companion + screen control + flexible approval
+# MuseME for Android — v0.5.2 companion + screen control + flexible approval
 
 Let your Muse work on your phone too — over your private tailnet, with
 your consent. This is the Tier 1 companion plus Tier 2 screen
