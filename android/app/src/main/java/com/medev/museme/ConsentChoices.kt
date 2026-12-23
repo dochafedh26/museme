@@ -1,10 +1,16 @@
 package com.medev.museme
 
 import android.content.Context
+import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.util.TypedValue
+import android.view.Gravity
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.PopupMenu
+import android.widget.PopupWindow
+import android.widget.TextView
 
 /**
  * Pure menu model for the consent card (v0.4.1), unit-tested.
@@ -148,20 +154,99 @@ class ConsentChoicesView(
         setGuardDone(false)
     }
 
+    /**
+     * Theme A dropdown (navy/cyan, rounded) — NOT the stock white
+     * PopupMenu, which clashed with the card. Mirrors the Windows
+     * consent dropdown: panel #0D2742, item #102A44, pressed
+     * #0B2138, off-white text, overlays upward from the button.
+     */
     private fun showMenu(
         ctx: Context,
         anchor: Button,
         choices: List<ConsentChoice>,
     ) {
-        val menu = PopupMenu(ctx, anchor)
-        for ((index, choice) in choices.withIndex()) {
-            menu.menu.add(0, index, index, ConsentMenuLogic.label(choice))
+        val panel = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = Ui.dp(ctx, 14).toFloat()
+                setColor(Color.parseColor("#0D2742"))
+                setStroke(Ui.dp(ctx, 1), Ui.CARD_BORDER)
+            }
+            val pad = Ui.dp(ctx, 6)
+            setPadding(pad, pad, pad, pad)
         }
-        menu.setOnMenuItemClickListener { item ->
-            choices.getOrNull(item.itemId)?.let(onChoice)
-            true
+        val popup = PopupWindow(
+            panel,
+            maxOf(anchor.width, Ui.dp(ctx, 288)),
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            true,
+        ).apply {
+            elevation = Ui.dp(ctx, 12).toFloat()
+            isOutsideTouchable = true
+            setBackgroundDrawable(
+                GradientDrawable().apply {
+                    setColor(Color.TRANSPARENT)
+                },
+            )
         }
-        menu.show()
+        for (choice in choices) {
+            val item = TextView(ctx).apply {
+                text = ConsentMenuLogic.label(choice)
+                setTextColor(Ui.TEXT)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                gravity = Gravity.CENTER_VERTICAL
+                minHeight = Ui.dp(ctx, 48)
+                setPadding(Ui.dp(ctx, 14), 0, Ui.dp(ctx, 14), 0)
+                isClickable = true
+                isFocusable = true
+                background = StateListDrawable().apply {
+                    fun itemShape(color: Int) = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = Ui.dp(ctx, 10).toFloat()
+                        setColor(color)
+                    }
+                    addState(
+                        intArrayOf(android.R.attr.state_pressed),
+                        itemShape(Color.parseColor("#173A5C")),
+                    )
+                    addState(intArrayOf(), itemShape(Color.parseColor("#102A44")))
+                }
+                setOnClickListener {
+                    popup.dismiss()
+                    onChoice(choice)
+                }
+            }
+            panel.addView(
+                item,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = Ui.dp(ctx, 2) },
+            )
+        }
+        // Overlay upward like Windows; clamp so it stays on screen.
+        panel.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(
+                popup.width, android.view.View.MeasureSpec.EXACTLY,
+            ),
+            android.view.View.MeasureSpec.makeMeasureSpec(
+                0, android.view.View.MeasureSpec.UNSPECIFIED,
+            ),
+        )
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val xOff = if (anchor === approveButton) {
+            anchor.width - popup.width
+        } else {
+            0
+        }
+        val up = panel.measuredHeight + Ui.dp(ctx, 8)
+        if (loc[1] - up >= 0) {
+            popup.showAsDropDown(anchor, xOff, -anchor.height - up)
+        } else {
+            popup.showAsDropDown(anchor, xOff, Ui.dp(ctx, 8))
+        }
     }
 
     /** 800 ms anti-reflex guard: Approve (and its menu) stays
