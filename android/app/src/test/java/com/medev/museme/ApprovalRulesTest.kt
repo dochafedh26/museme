@@ -132,9 +132,27 @@ class ApprovalRulesTest {
     }
 
     @Test
-    fun voiceAndNotificationCannotCreateOrUseRules() {
+    fun neverRememberForcesAskEvenForRememberableCategory() {
+        // SCREENSHOT allows rules for brain requests, but a
+        // neverRemember target must never create or use one.
         val e = engine()
-        for (surface in listOf("voice", "notification", "network")) {
+        val target = RuleTarget.neverRemember(
+            ApprovalCategories.SCREENSHOT, "Screenshot (per-shot)",
+        )
+        assertFalse(target.rememberable)
+        assertNull(
+            e.createFromChoice(
+                target, ConsentChoice.APPROVE_ALWAYS, "overlay", now,
+            ),
+        )
+        assertTrue(e.check(target, "network", now) is RuleCheck.Ask)
+        assertTrue(e.all().isEmpty())
+    }
+
+    @Test
+    fun nonCardSurfacesCannotCreateRulesAndOnlyNetworkUsesThem() {
+        val e = engine()
+        for (surface in listOf("notification", "network")) {
             assertNull(
                 surface,
                 e.createFromChoice(
@@ -143,8 +161,10 @@ class ApprovalRulesTest {
             )
         }
         e.createFromChoice(launch, ConsentChoice.APPROVE_ALWAYS, "overlay", now)
-        // Voice can never use a remembered approval to skip consent.
-        assertTrue(e.check(launch, "voice", now) is RuleCheck.Ask)
+        // Only the signed network surface may use a remembered
+        // approval to skip consent; every other surface asks.
+        assertTrue(e.check(launch, "notification", now) is RuleCheck.Ask)
+        assertTrue(e.check(launch, "activity", now) is RuleCheck.Ask)
         assertTrue(e.check(launch, "network", now) is RuleCheck.Allow)
     }
 

@@ -39,23 +39,23 @@ func TestExactMatchOnly(t *testing.T) {
 	if _, err := s.Create(launchReq(`D:\App\app.exe`), Allow, Always, 0, 0, "windows-tray"); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ := s.Check(launchReq(`D:\App\app.exe`), "client"); d != ApprovedByRule {
+	if d, _ := s.Check(launchReq(`D:\App\app.exe`)); d != ApprovedByRule {
 		t.Fatalf("exact match decision = %q", d)
 	}
 	// Different path, same folder: no wildcard, must ask.
-	if d, _ := s.Check(launchReq(`D:\App\other.exe`), "client"); d != "" {
+	if d, _ := s.Check(launchReq(`D:\App\other.exe`)); d != "" {
 		t.Fatalf("different path matched rule: %q", d)
 	}
 	// Same path, different args: different exact target.
 	withArgs := Request{Category: CatLaunch, Target: `D:\App\app.exe`,
 		TargetHash: HashTarget(CatLaunch, "D:\\App\\app.exe\x00--flag")}
-	if d, _ := s.Check(withArgs, "client"); d != "" {
+	if d, _ := s.Check(withArgs); d != "" {
 		t.Fatalf("different args matched rule: %q", d)
 	}
 	// Same target, different category: no match.
 	other := launchReq(`D:\App\app.exe`)
 	other.Category = CatClipboardSet
-	if d, _ := s.Check(other, "client"); d != "" {
+	if d, _ := s.Check(other); d != "" {
 		t.Fatalf("different category matched rule: %q", d)
 	}
 }
@@ -68,14 +68,14 @@ func TestDenyAlwaysBlocksAndReplaces(t *testing.T) {
 	if err != nil || d != DeniedAlways || rule == nil {
 		t.Fatalf("deny always: %q %v %v", d, rule, err)
 	}
-	if d, _ := s.Check(req, "client"); d != DeniedAlways {
+	if d, _ := s.Check(req); d != DeniedAlways {
 		t.Fatalf("repeat decision = %q, want denied_always", d)
 	}
 	// Approving always later replaces the deny rule for that target.
 	if _, _, err := s.ApplyChoice(req, ApproveAlways, "windows-tray"); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ := s.Check(req, "client"); d != ApprovedByRule {
+	if d, _ := s.Check(req); d != ApprovedByRule {
 		t.Fatalf("after replace decision = %q", d)
 	}
 	if got := events(*recs); !strings.Contains(got, "rule_created") ||
@@ -109,13 +109,13 @@ func TestNeverRemember(t *testing.T) {
 		// Even a hand-planted rule must not be used.
 		s.rules = append(s.rules, Rule{ID: "planted", Category: CanonicalCategory(cat),
 			TargetHash: req.TargetHash, Effect: Allow, Scope: Always})
-		if d, _ := s.Check(req, "client"); d != "" {
+		if d, _ := s.Check(req); d != "" {
 			t.Fatalf("never category %q used planted rule: %q", cat, d)
 		}
 		s.rules = nil
 		// Snooze must not suppress the next fresh prompt either.
-		s.Snooze(req, "windows-tray")
-		if d, _ := s.Check(req, "client"); d != "" {
+		s.Snooze(req)
+		if d, _ := s.Check(req); d != "" {
 			t.Fatalf("never category %q snooze-suppressed: %q", cat, d)
 		}
 	}
@@ -132,7 +132,7 @@ func TestExpiryAndMaxUses(t *testing.T) {
 		t.Fatalf("default expiry = %v, want +30d", r.ExpiresAt)
 	}
 	*now = now.Add(DefaultAlwaysTTL + time.Second)
-	if d, _ := s.Check(req, "client"); d != "" {
+	if d, _ := s.Check(req); d != "" {
 		t.Fatalf("expired rule still used: %q", d)
 	}
 	if !strings.Contains(events(*recs), "rule_expired") {
@@ -144,7 +144,7 @@ func TestExpiryAndMaxUses(t *testing.T) {
 		t.Fatal(err)
 	}
 	*now = now.Add(61 * time.Minute)
-	if d, _ := s.Check(req, "client"); d != "" {
+	if d, _ := s.Check(req); d != "" {
 		t.Fatalf("1h rule used after 61m: %q", d)
 	}
 	// Max uses.
@@ -152,11 +152,11 @@ func TestExpiryAndMaxUses(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < LimitedUses; i++ {
-		if d, _ := s.Check(req, "client"); d != ApprovedByRule {
+		if d, _ := s.Check(req); d != ApprovedByRule {
 			t.Fatalf("use %d decision = %q", i+1, d)
 		}
 	}
-	if d, _ := s.Check(req, "client"); d != "" {
+	if d, _ := s.Check(req); d != "" {
 		t.Fatalf("exhausted rule still used: %q", d)
 	}
 	if n, _ := s.Stats(); n != 0 {
@@ -170,7 +170,7 @@ func TestSessionScopeDiesOnRestartAndClear(t *testing.T) {
 	if _, _, err := s.ApplyChoice(req, ApproveSession, "windows-tray"); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ := s.Check(req, "client"); d != ApprovedByRule {
+	if d, _ := s.Check(req); d != ApprovedByRule {
 		t.Fatalf("session rule decision = %q", d)
 	}
 	// Session rules are never persisted: a fresh store over the same
@@ -179,7 +179,7 @@ func TestSessionScopeDiesOnRestartAndClear(t *testing.T) {
 	if err := s2.Load(); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ := s2.Check(req, "client"); d != "" {
+	if d, _ := s2.Check(req); d != "" {
 		t.Fatalf("session rule survived restart: %q", d)
 	}
 	// Tray restart clears session rules in the live store too, but
@@ -191,10 +191,10 @@ func TestSessionScopeDiesOnRestartAndClear(t *testing.T) {
 	if n := s.ClearSession("tray restart"); n != 1 {
 		t.Fatalf("cleared %d session rules, want 1", n)
 	}
-	if d, _ := s.Check(req, "client"); d != "" {
+	if d, _ := s.Check(req); d != "" {
 		t.Fatalf("session rule survived tray restart: %q", d)
 	}
-	if d, _ := s.Check(always, "client"); d != ApprovedByRule {
+	if d, _ := s.Check(always); d != ApprovedByRule {
 		t.Fatalf("always rule lost on session clear: %q", d)
 	}
 	// Always rules DO persist across agent restart.
@@ -202,26 +202,8 @@ func TestSessionScopeDiesOnRestartAndClear(t *testing.T) {
 	if err := s3.Load(); err != nil {
 		t.Fatal(err)
 	}
-	if d, _ := s3.Check(always, "client"); d != ApprovedByRule {
+	if d, _ := s3.Check(always); d != ApprovedByRule {
 		t.Fatalf("always rule did not persist: %q", d)
-	}
-}
-
-func TestVoiceCannotCreateOrUse(t *testing.T) {
-	s, _, _ := testStore(t)
-	req := launchReq(`D:\App\app.exe`)
-	if _, err := s.Create(req, Allow, Always, 0, 0, "voice"); err == nil {
-		t.Fatal("voice created a rule")
-	}
-	if _, err := s.Create(req, Allow, Always, 0, 0, "windows-tray"); err != nil {
-		t.Fatal(err)
-	}
-	if d, _ := s.Check(req, "voice"); d != "" {
-		t.Fatalf("voice used a rule: %q", d)
-	}
-	s.Snooze(req, "voice")
-	if d, _ := s.Check(req, "voice"); d != "" {
-		t.Fatalf("voice used snooze/rule: %q", d)
 	}
 }
 
@@ -232,11 +214,11 @@ func TestSnoozeAndRevokeAll(t *testing.T) {
 	if err != nil || d != Snoozed {
 		t.Fatalf("ask later: %q %v", d, err)
 	}
-	if d, _ := s.Check(req, "client"); d != Snoozed {
+	if d, _ := s.Check(req); d != Snoozed {
 		t.Fatalf("snoozed repeat = %q", d)
 	}
 	*now = now.Add(SnoozeTTL + time.Second)
-	if d, _ := s.Check(req, "client"); d != "" {
+	if d, _ := s.Check(req); d != "" {
 		t.Fatalf("snooze did not expire: %q", d)
 	}
 	if _, err := s.Create(req, Allow, Always, 0, 0, "windows-tray"); err != nil {
@@ -245,7 +227,7 @@ func TestSnoozeAndRevokeAll(t *testing.T) {
 	if n := s.RevokeAll("windows-tray"); n != 1 {
 		t.Fatalf("revoke all = %d", n)
 	}
-	if d, _ := s.Check(req, "client"); d != "" {
+	if d, _ := s.Check(req); d != "" {
 		t.Fatalf("rule survived revoke-all: %q", d)
 	}
 	// Revoke one by id.
@@ -266,7 +248,6 @@ func TestLoadDropsSmuggledRulesAndStats(t *testing.T) {
 	planted := diskFile{Rules: []Rule{
 		{ID: "a", Category: CatElevation, TargetHash: "x", Effect: Allow, Scope: Always, ExpiresAt: &exp},
 		{ID: "b", Category: CatLaunch, TargetHash: "y", Effect: Allow, Scope: Session},
-		{ID: "c", Category: CatLaunch, TargetHash: "z", Effect: Allow, Scope: Always, CreatedBy: "voice", ExpiresAt: &exp},
 		{ID: "d", Category: CatLaunch, Target: `D:\a.exe`, TargetHash: HashTarget(CatLaunch, "D:\\a.exe\x00"),
 			Effect: Allow, Scope: Always, CreatedBy: "windows-tray", ExpiresAt: &exp, Uses: 2},
 	}}
@@ -283,7 +264,7 @@ func TestLoadDropsSmuggledRulesAndStats(t *testing.T) {
 		t.Fatalf("stats after load: n=%d last=%v", n, last)
 	}
 	req := launchReq(`D:\a.exe`)
-	if d, _ := s.Check(req, "client"); d != ApprovedByRule {
+	if d, _ := s.Check(req); d != ApprovedByRule {
 		t.Fatalf("legit rule decision = %q", d)
 	}
 	if n, last := s.Stats(); n != 1 || last == nil || !last.Equal(now) {

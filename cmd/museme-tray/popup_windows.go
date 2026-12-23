@@ -19,9 +19,9 @@
 // options render disabled for never-remember categories (elevation,
 // delete, git push, screen start, pairing, credential, outside
 // roots, install). The 800ms guard covers every approve choice;
-// Enter never approves. Voice, update and revoke cards stay
-// once-only (flexible=false): voice can never create a rule, and
-// the MessageBox fallback / balloon notification are once-only too.
+// Enter never approves. Update and revoke cards stay once-only
+// (flexible=false), and the MessageBox fallback / balloon
+// notification are once-only too.
 //
 // One reusable component serves every prompt type (sensitive exec,
 // launch normal/elevated, exec_elevated, control_start, pairing
@@ -213,7 +213,7 @@ func showPromptOnUI(spec promptSpec) string {
 	return "deny_once"
 }
 
-// showPrompt is the once-only boolean form (voice, update, revoke,
+// showPrompt is the once-only boolean form (update, revoke,
 // tray-local confirmations). Flexible consent cards use
 // showPromptChoice.
 func showPrompt(spec promptSpec) bool {

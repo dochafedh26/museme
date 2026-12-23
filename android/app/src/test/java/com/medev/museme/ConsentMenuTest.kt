@@ -177,9 +177,9 @@ class ConsentMenuTest {
         )
         assertTrue(ConsentChoice.APPROVE_1H.createsRule)
         assertTrue(ConsentChoice.APPROVE_NEXT5.createsRule)
-        // Voice/shade surfaces still cannot create these rules.
+        // Non-card surfaces still cannot create these rules.
         val engine = RuleEngine()
-        for (surface in listOf("voice", "notification", "network")) {
+        for (surface in listOf("notification", "network")) {
             assertNull(
                 engine.createFromChoice(
                     launch, ConsentChoice.APPROVE_NEXT5, surface, now,

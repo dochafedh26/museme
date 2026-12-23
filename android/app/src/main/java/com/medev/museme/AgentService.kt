@@ -30,6 +30,8 @@ class AgentService : Service() {
     override fun onCreate() {
         super.onCreate()
         AgentRuntime.ensureForegroundTracking(this)
+        // v0.5.0 migration (idempotent; also run by MainActivity).
+        Prefs.removeLegacyVoiceData(this)
         audit = AuditLog.get(this)
         ensureChannel()
         instance = this
@@ -135,7 +137,6 @@ class AgentService : Service() {
         ConsentManager.cancelAll(this)
         // Session approval rules + snoozes die with the agent.
         ApprovalRuleStore.endSession(this, "agent session ended: $reason")
-        VoiceSession.cancel()
         ControlManager.stop(this, reason)
         server?.stop()
         server = null
@@ -196,20 +197,6 @@ class AgentService : Service() {
             Intent(this, AgentService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        // Voice push-to-talk: opens MainActivity straight into
-        // listening (on-device only; see VoiceSession). The mic is
-        // only ever opened from that foreground activity.
-        val voiceIntent = PendingIntent.getActivity(
-            this, 3,
-            Intent(this, MainActivity::class.java)
-                .setAction(MainActivity.ACTION_VOICE)
-                .addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP,
-                ),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
         return Notification.Builder(this, CHANNEL_AGENT)
             .setSmallIcon(R.drawable.ic_stat_museme)
             .setContentTitle("MuseME")
@@ -226,9 +213,6 @@ class AgentService : Service() {
             )
             .addAction(
                 Notification.Action.Builder(null, "Stop", stopIntent).build(),
-            )
-            .addAction(
-                Notification.Action.Builder(null, "Voice", voiceIntent).build(),
             )
             .build()
     }

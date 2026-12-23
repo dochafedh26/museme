@@ -15,7 +15,7 @@ Include: affected version, what an attacker gains, and steps to reproduce (a pro
 
 | Version | Supported |
 |---|---|
-| 1.2.2 | ✅ (current stable; Windows voice beta, Android v0.4.4 alpha) |
+| 1.3.0 | ✅ (current; Android v0.5.0 alpha) |
 | 1.0.0 | ✅ |
 | 1.0.0-rc1 | ❌ — upgrade |
 | pre-1.0 private builds | ❌ — upgrade |
@@ -33,7 +33,7 @@ MuseME is designed so that **no single network position is enough** to control y
 - **Screen control**: off by default (tray master toggle), per-session approval, visible red frame/pill/Stop overlay plus cursor activity capsule excluded from captures, automatic pause on physical mouse/keyboard input. Activity/input labels are shown on screen, bounded (≤120/≤80 chars, no control characters) and audited as length + SHA-256 only, never in clear; setting activity requires an active control session. See docs/CONTROL.md.
 - **Audit**: append-only, hash-chained log of requests and decisions. Typed text, launch arguments, and elevated command lines are recorded as length/hash only, never in clear.
 - **Downloads**: Setup's assisted Tailscale install fetches only the official installer over HTTPS and verifies its Authenticode signature publisher contains "Tailscale" before executing it; any verification failure aborts with manual guidance. Auto-update downloads come only from the configured GitHub repo's releases over HTTPS, the Setup exe is SHA-256-verified against that release's `SHA256SUMS`, the hash is shown on the consent card, and nothing installs without your click or ever downgrades.
-- **Voice (v1.2 free-form inbox)**: push-to-talk only (no wake word/always-listening), local recognition only with no cloud fallback. The transcript is forwarded to the paired Muse through a memory-only agent inbox (30-min expiry, deleted after reply/cancel/delivery, audit length+hash only) and interpreted naturally; only stop/pause/status execute locally. The 1.2.2 latency flow changes timing, not authority: the speaking alert only prewarms Muse, partial transcripts only prepare an intent (no side effects, no consent card), only the final transcript is executed, duplicate session events are deduped to one execution, and the instant on-device ack is neither consent nor execution. Voice is not authentication and can never approve consent, create/use an approval rule, elevate or bypass gates — a transcript saying "approve" is inert text, and whatever Muse attempts still faces master toggles, consent cards and UAC. Spoofed/replayed/other-person speech can at most ask Muse to try something gated. Mic records only between press and stop/Esc/timeout; temp audio deleted. See docs/VOICE.md.
+- **No voice (1.3.0):** push-to-talk, microphone capture, whisper and voice endpoints were removed entirely; talk to Muse in chat as usual.
 - **Kill switches**: pause everything or switch to read-only from the tray; revoke pairing to invalidate the client key; stop the scheduled tasks to remove the agent entirely.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for detail.

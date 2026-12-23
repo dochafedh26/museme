@@ -177,18 +177,6 @@ verified, and neither is silent:
    notifications and private windows included.
 5. **Availability**: a hostile tailnet peer can flood the port; the watchdog
    keeps the agent alive but this is not a DoS-hardened service.
-6. **Voice spoofing / false triggers** (v1.2 free-form inbox):
-   push-to-talk only, visible listening state, "Sent to Muse"
-   shows the transcript, cancel in tray menu. Voice never approves,
-   creates/uses rules, or elevates; a spoofed utterance can only
-   ask Muse to attempt something that still faces consent
-   cards/UAC/master toggles. Residual: someone in earshot during
-   your push-to-talk window can dictate an instruction Muse may
-   act on within already-approved scope (roots, remembered rules,
-   active control session) — review Muse's voice replies. Mic
-   privacy: local STT only, no cloud fallback, temp audio deleted,
-   transcript memory-only in the inbox (30-min expiry) and
-   hash-only in audit.
 7. **Unsigned binaries** (rc1): releases ship `SHA256SUMS`; verify them.
    Code signing is on the roadmap.
 

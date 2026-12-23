@@ -53,7 +53,7 @@ import (
 // Version is the release this setup installs. Kept as a const (the core
 // agent also uses a const), so the build scripts name artifacts with the
 // same string instead of using -ldflags -X.
-const Version = "1.2.1"
+const Version = "1.3.0"
 
 const (
 	AgentUserName   = "museme"
@@ -1014,7 +1014,7 @@ func MuseOnboardingPrompt(workspace string, paired bool) string {
 	repo := "https://github.com/" + MuseMERepo
 	var b strings.Builder
 	b.WriteString("Please finish setting up MuseME with my Windows PC. " +
-		"You are the brain; MuseME is only your arms, eyes and ears on that PC, " +
+		"You are the brain; MuseME is only your arms and eyes on that PC, " +
 		"and I will keep talking to you, not to MuseME.\n\n")
 	fmt.Fprintf(&b, "1. Install or update the MuseME skill from %s/blob/v%s/skill/SKILL.md "+
 		"(save it as a custom skill if you can; otherwise read and follow it now). "+

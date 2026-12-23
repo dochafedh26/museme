@@ -25,7 +25,7 @@
 // later; remembering disabled for never-remember categories). The
 // tray Approval rules submenu lists/revokes remembered exact-match
 // rules. Balloons are notifications only — once-only, no rule
-// creation from the shade. Voice cards stay once-only.
+// creation from the shade.
 //
 // Agent watchdog: if the agent is unreachable >=60s the tray
 // restarts its scheduled task (bounded backoff, menu toggle, log);
@@ -74,6 +74,7 @@ import (
 
 	"museme/internal/activity"
 	"museme/internal/elevated"
+	"museme/internal/migrate"
 	"museme/internal/motion"
 	"museme/internal/pairing"
 	"museme/internal/proto"
@@ -105,14 +106,6 @@ type trayConfig struct {
 	// UpdateLastNotifiedVersion suppresses repeat balloons for a
 	// release the user has already been told about.
 	UpdateLastNotifiedVersion string `json:"update_last_notified_version,omitempty"`
-	// VoiceHotkey: push-to-talk combo, e.g. "ctrl+alt+m" (default).
-	VoiceHotkey string `json:"voice_hotkey,omitempty"`
-	// VoiceLanguage: whisper language code ("en"/"fr"/"ar"/"auto")
-	// or SAPI culture ("en-US"/"fr-FR"). Empty = auto/default.
-	VoiceLanguage string `json:"voice_language,omitempty"`
-	// VoiceStoreTranscript: explicit opt-in to store raw voice
-	// transcripts in voice.log. Default false = length+hash only.
-	VoiceStoreTranscript bool `json:"voice_store_transcript,omitempty"`
 }
 
 var (
@@ -322,12 +315,8 @@ type state struct {
 	rules         []trayRule
 	rulesCount    int
 	rulesLastUsed string
-	// Voice inbox indicator: waiting for Muse / Muse working.
-	voicePending   int
-	voiceWorking   int
-	lastVoiceReply string
-	sessionClear   bool // clear-session sent for this tray process
-	screenSynced   bool // master toggle synced to agent
+	sessionClear  bool // clear-session sent for this tray process
+	screenSynced  bool // master toggle synced to agent
 }
 
 var st = &state{seen: map[string]bool{}, sessionSeen: map[string]bool{}}
@@ -418,12 +407,6 @@ func pollLoop() {
 				st.rulesCount = int(n)
 			}
 			st.rulesLastUsed, _ = status["rules_last_used_at"].(string)
-			if n, ok := status["pending_voice"].(float64); ok {
-				st.voicePending = int(n)
-			}
-			if n, ok := status["voice_working"].(float64); ok {
-				st.voiceWorking = int(n)
-			}
 			st.roots = nil
 			if roots, ok := status["roots"].([]any); ok {
 				for _, r := range roots {
@@ -462,16 +445,6 @@ func pollLoop() {
 			}
 			if tick%10 == 1 {
 				go refreshRules()
-			}
-			// Reply latency (1.2.3): while a voice request is
-			// pending/working, poll replies every tick (~500ms)
-			// so Muse's reply balloon lands ~1.5s sooner; idle
-			// stays at the old ~2s cadence.
-			st.mu.Lock()
-			voiceBusy := st.voicePending > 0 || st.voiceWorking > 0
-			st.mu.Unlock()
-			if voiceBusy || tick%4 == 2 {
-				go pollVoiceReplies()
 			}
 		}
 		updateTooltip()
@@ -969,8 +942,7 @@ func joinArgs(args []string) string {
 }
 
 // doClipboard executes an agent-gated clipboard set. The consent
-// card/rule already ran agent-side; tray-local voice clipboard is a
-// separate once-only confirmed path and never lands here.
+// card/rule already ran agent-side.
 func doClipboard(req *traySessionRequest) traySessionResult {
 	res := traySessionResult{ID: req.ID, Decision: req.Decision}
 	start := time.Now()
@@ -1313,14 +1285,7 @@ const (
 	menuCheckUpdates
 	menuInstallUpdate
 	menuUpdateToggle
-	menuVoice
 	menuRulesRevokeAll
-	menuVoiceCancel
-	menuVoiceDownload
-	menuVoiceDelete
-	menuVoiceLangEN
-	menuVoiceLangFR
-	menuVoiceLangAR
 	menuChangeFolder
 )
 
@@ -1441,13 +1406,6 @@ func tooltipText() string {
 			tip += fmt.Sprintf(" - %d approval rules", st.rulesCount)
 		}
 	}
-	if voiceListening() {
-		tip = "MuseME 🎙 LISTENING - press hotkey to stop, Esc to cancel"
-	} else if st.voiceWorking > 0 {
-		tip = "MuseME 🎙 Muse is working on your voice request…"
-	} else if st.voicePending > 0 {
-		tip = "MuseME 🎙 voice request sent — waiting for Muse…"
-	}
 	if !st.controlUntil.IsZero() && time.Now().Before(st.controlUntil) {
 		tip = "MuseME SCREEN CONTROL ACTIVE until " +
 			st.controlUntil.Format("15:04:05")
@@ -1535,32 +1493,6 @@ func showMenu() {
 			}
 		}
 		appendMenu(menu, mfString|mfGrayed, menuStatus, rulesText)
-	}
-	appendMenu(menu, mfSeparator, 0, "")
-	voiceText := "Push to talk to Muse"
-	if voiceListening() {
-		voiceText = "Muse is listening… press to stop (Esc cancels)"
-	}
-	appendMenu(menu, mfString, menuVoice, voiceText)
-	appendMenu(menu, mfString, menuVoiceDownload, "Download whisper voice (EN/FR/AR)")
-	appendMenu(menu, mfString, menuVoiceDelete, "Delete whisper voice model")
-	appendMenu(menu, mfString, menuVoiceLangEN, "Voice language: English")
-	appendMenu(menu, mfString, menuVoiceLangFR, "Voice language: Français")
-	appendMenu(menu, mfString, menuVoiceLangAR, "Voice language: العربية")
-	st.mu.Lock()
-	voicePending, voiceWorking, lastReply := st.voicePending, st.voiceWorking, st.lastVoiceReply
-	st.mu.Unlock()
-	if voicePending+voiceWorking > 0 {
-		state := "waiting for Muse"
-		if voiceWorking > 0 {
-			state = "Muse working"
-		}
-		appendMenu(menu, mfString, menuVoiceCancel,
-			fmt.Sprintf("Cancel voice request(s) (%d, %s)", voicePending+voiceWorking, state))
-	}
-	if lastReply != "" {
-		appendMenu(menu, mfString|mfGrayed, menuStatus,
-			"Last voice reply: "+truncate(lastReply, 70))
 	}
 	appendMenu(menu, mfSeparator, 0, "")
 	appendMenu(menu, mfString, menuPair, "Pair a Muse...")
@@ -1679,9 +1611,14 @@ func showMenu() {
 	procDestroyMenu.Call(menu)
 }
 
-func shellOpen(path string) {
-	procShellExecuteW.Call(0, uintptr(unsafe.Pointer(utf16("open"))),
+// shellOpen reports ShellExecute success (return value > 32);
+// callers that promise the user an app opened must check it —
+// a bare "code" or an uninstalled protocol handler fails silently
+// otherwise and the caller would claim success.
+func shellOpen(path string) bool {
+	r, _, _ := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(utf16("open"))),
 		uintptr(unsafe.Pointer(utf16(path))), 0, 0, 1 /* SW_SHOWNORMAL */)
+	return r > 32
 }
 
 func handleCommand(id uintptr) {
@@ -1705,23 +1642,6 @@ func handleCommand(id uintptr) {
 	switch id {
 	case menuRulesRevokeAll:
 		go revokeAllRules()
-	case menuVoice:
-		voicePress()
-	case menuVoiceCancel:
-		go cancelVoiceRequests()
-	case menuVoiceDownload:
-		go ensureWhisperDownload()
-	case menuVoiceDelete:
-		go deleteWhisper()
-	case menuVoiceLangEN:
-		cfg.VoiceLanguage = "en"
-		_ = saveTrayConfig()
-	case menuVoiceLangFR:
-		cfg.VoiceLanguage = "fr"
-		_ = saveTrayConfig()
-	case menuVoiceLangAR:
-		cfg.VoiceLanguage = "ar"
-		_ = saveTrayConfig()
 	case menuPause:
 		go func() {
 			_, _ = apiCall("POST", "/v1/control", map[string]any{"paused": !paused})
@@ -1813,13 +1733,6 @@ func wndProc(h uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case message == wmTrayIcon:
 		if lParam == wmRButtonUp || lParam == wmLButtonUp {
 			showMenu()
-		}
-		return 0
-	case message == wmHotkey:
-		if wParam == voiceHotkeyID {
-			voicePress()
-		} else if wParam == voiceEscID {
-			voiceCancel("Esc")
 		}
 		return 0
 	case message == wmCommand:
@@ -2636,6 +2549,19 @@ func main() {
 	if syscall.GetLastError() == syscall.Errno(183) { // ERROR_ALREADY_EXISTS
 		return
 	}
+	// v1.3.0 removed voice: strip its tray.json keys and delete
+	// the whisper sidecar/model a pre-1.3.0 install downloaded
+	// into <trayDir>\voice. Only MuseME's own voice files are
+	// removed (see internal/migrate); best-effort, never blocks
+	// startup. Runs after the single-instance mutex so two trays
+	// cannot race the tray.json rewrite; Setup runs the same
+	// cleanup during upgrade (tray stopped).
+	if removed, stripped, merr := migrate.CleanupTrayDir(trayDir); merr != nil {
+		trayLogf("voice migration cleanup: %v", merr)
+	} else if len(removed) > 0 || stripped {
+		trayLogf("voice migration cleanup: removed %d voice file(s), config keys stripped=%v",
+			len(removed), stripped)
+	}
 	hInstance, _, _ := procGetModuleHandleW.Call(0)
 	// Brand icon embedded as PE resource 1 (amber control variant = 2);
 	// fall back to stock icons if the resource is missing.
@@ -2672,7 +2598,6 @@ func main() {
 		balloon("MuseME", "Warning: physical-input pause hooks unavailable.")
 	}
 	addTrayIcon()
-	registerVoiceHotkey()
 	go pollLoop()
 	go addrRefreshLoop()
 	go updateCheckLoop()

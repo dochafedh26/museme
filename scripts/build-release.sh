@@ -10,7 +10,7 @@
 # in sync; it only names artifacts.
 set -euo pipefail
 
-VERSION="${VERSION:-1.2.3}"
+VERSION="${VERSION:-1.3.0}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 

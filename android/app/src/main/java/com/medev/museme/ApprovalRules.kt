@@ -17,8 +17,8 @@ import java.util.UUID
  * Rules live only on this phone (app-private file for "always",
  * memory only for "session"), are never synced, and can only be
  * created by a physical tap on the consent card (overlay or
- * activity) — never by voice, never from the notification shade,
- * never by the network client.
+ * activity) — never from the notification shade and never by
+ * the network client.
  *
  * Never-remember categories always get a fresh card with the
  * 800 ms guard, even if a (forged/stale) rule for them exists on
@@ -119,6 +119,11 @@ data class RuleTarget(
     val category: String,
     val target: String,
     val display: String,
+    /**
+     * Force the consent card every time even when [category]
+     * is generally rememberable. Set only by [neverRemember].
+     */
+    val forceAsk: Boolean = false,
 ) {
     /** Stable exact-match hash: category + target, nothing fuzzy. */
     val targetHash: String
@@ -127,7 +132,7 @@ data class RuleTarget(
         )
 
     val rememberable: Boolean
-        get() = ApprovalCategories.isRememberable(category)
+        get() = !forceAsk && ApprovalCategories.isRememberable(category)
 
     companion object {
         fun launch(pkg: String, label: String): RuleTarget =
@@ -152,7 +157,7 @@ data class RuleTarget(
             )
 
         fun neverRemember(category: String, display: String): RuleTarget =
-            RuleTarget(category, category, display)
+            RuleTarget(category, category, display, forceAsk = true)
     }
 }
 
@@ -263,8 +268,8 @@ class RuleEngine(
     /**
      * Create a rule from a card choice. Returns null (and creates
      * nothing) for never-remember categories, once-only choices,
-     * and forbidden surfaces: voice and the notification shade can
-     * never create a rule.
+     * and forbidden surfaces: only a physical tap on a consent
+     * card (overlay or activity) can create a rule.
      */
     @Synchronized
     fun createFromChoice(
@@ -337,15 +342,15 @@ class RuleEngine(
 
     /**
      * Check [target] before showing a card. [surface] is who is
-     * asking: voice can never use a remembered approval to skip
-     * consent, so a voice-originated check always asks (and voice
-     * paths in this app do not call this at all — defence in
-     * depth). Expired/exhausted rules are pruned + audited here.
+     * asking: only the signed network surface may use a
+     * remembered approval to skip consent; every other surface
+     * always asks. Expired/exhausted rules are pruned + audited
+     * here.
      */
     @Synchronized
     fun check(target: RuleTarget, surface: String, nowMs: Long): RuleCheck {
         if (!target.rememberable) return RuleCheck.Ask
-        if (surface == SURFACE_VOICE) return RuleCheck.Ask
+        if (surface != SURFACE_NETWORK) return RuleCheck.Ask
         pruneExpired(nowMs)
         val snoozeUntil = snoozes[target.targetHash]
         if (snoozeUntil != null) {
@@ -457,7 +462,6 @@ class RuleEngine(
         const val SURFACE_OVERLAY = "overlay"
         const val SURFACE_ACTIVITY = "activity"
         const val SURFACE_NOTIFICATION = "notification"
-        const val SURFACE_VOICE = "voice"
         const val SURFACE_NETWORK = "network"
         val CARD_SURFACES = setOf(SURFACE_OVERLAY, SURFACE_ACTIVITY)
 

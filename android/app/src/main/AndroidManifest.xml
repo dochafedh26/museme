@@ -18,19 +18,6 @@
          ColorOS. Special app access; user grants it in Settings via
          the in-app "Approval requests" card. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
-    <!-- Voice push-to-talk (v0.3.0, bundled whisper v0.3.2):
-         microphone is opened only from MainActivity after the user
-         pushes to talk, recognition is on-device only (bundled
-         whisper.cpp tiny model downloaded once over HTTPS into
-         app-private storage and SHA-256-verified, or the system
-         on-device recognizer; no cloud fallback), and audio is
-         never recorded to disk or stored. Runtime permission,
-         asked on first use. -->
-    <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <uses-feature
-        android:name="android.hardware.microphone"
-        android:required="false" />
-
     <!-- Bounded wake lock only while a consented screen-control
          session is active/awaiting capture consent, so the display
          timeout does not kill control mid-task. Released on
@@ -47,38 +34,6 @@
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
-        </intent>
-        <!-- Voice "open …" allowlist resolution (Settings, browser,
-             Files, Camera, Clock, Calculator) without
-             QUERY_ALL_PACKAGES. -->
-        <intent>
-            <action android:name="android.settings.SETTINGS" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="android.intent.category.APP_BROWSER" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="android.intent.category.APP_FILES" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="android.intent.category.APP_CALCULATOR" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.VIEW" />
-            <data android:scheme="https" />
-        </intent>
-        <intent>
-            <action android:name="android.media.action.IMAGE_CAPTURE" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.SHOW_ALARMS" />
-        </intent>
-        <intent>
-            <action android:name="android.intent.action.OPEN_DOCUMENT" />
-            <data android:mimeType="*/*" />
         </intent>
     </queries>
 
@@ -120,16 +75,6 @@
             <intent-filter>
                 <action android:name="com.medev.museme.CONSENT_APPROVE" />
                 <action android:name="com.medev.museme.CONSENT_DENY" />
-            </intent-filter>
-        </receiver>
-
-        <!-- Listening-notification Cancel for voice push-to-talk.
-             Not exported: only our own PendingIntent may deliver it. -->
-        <receiver
-            android:name=".VoiceActionReceiver"
-            android:exported="false">
-            <intent-filter>
-                <action android:name="com.medev.museme.action.VOICE_CANCEL" />
             </intent-filter>
         </receiver>
 

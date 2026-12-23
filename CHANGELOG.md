@@ -4,6 +4,31 @@ All notable changes to MuseME are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.0 / Android v0.5.0 alpha] — 2026-12-23
+
+Voice removed entirely, by decision: keep MuseME simple.
+
+- Removed push-to-talk, microphone capture, whisper download/model/native code, voice inbox/realtime endpoints, client voice commands and voice docs (Windows tray + Android).
+- Migration deletes only MuseME voice artifacts/settings; pairing, shared folder, approval rules, consent and screen control are preserved. Android no longer requests RECORD_AUDIO.
+- Talk to Muse in chat as usual; MuseME remains its arms and eyes on the device.
+
+## [1.2.4 / Android v0.4.5 alpha] — 2026-12-22
+Local fast voice hybrid: exact safe commands execute on-device
+in <2s without waiting for Muse brain wake; free-form speech
+still goes to Muse.
+
+- Exact whole-utterance only (EN/FR/AR, confidence-gated):
+  open one known app, status, pause, resume, stop control,
+  screenshot with on-device consent. Compound/forbidden/
+  ambiguous/low-confidence speech is forwarded, never executed
+  locally and never rejected as unknown.
+- Brain notified via voice inbox item status `handled`
+  (`handled_locally`, intent, result); pending counts exclude
+  handled, ack/reply on handled is rejected — Muse must not
+  re-execute it. Final event carries handled fields.
+- Voice never approves, elevates or deletes; screenshot consent
+  is a physical tap/click, never the utterance itself.
+
 ## [1.2.3] — 2026-12-22
 Realtime voice latency, round 2 (Antigravity plan): remove every
 reconnect/polling delay MuseME controls; the first cold brain

@@ -33,8 +33,6 @@ object Prefs {
     private const val KEY_SAF_URI = "saf_tree_uri"
     private const val KEY_SAF_NAME = "saf_tree_name"
     private const val KEY_CONTROL_ENABLED = "control_master_enabled"
-    private const val KEY_VOICE_LANGUAGE = "voice_language"
-    private const val KEY_VOICE_TTS_REPLY = "voice_tts_reply"
 
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.applicationContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
@@ -83,36 +81,79 @@ object Prefs {
     }
 
     /**
-     * Pinned voice language ("en"/"fr"/"ar", v0.3.2). Null until
-     * the user picks one in the voice card; [VoiceLanguage.resolve]
-     * then defaults from the phone locale. Stored raw and
-     * normalized on read, so a stale value can never break voice.
+     * v0.5.0 migration: voice was removed entirely. Delete ONLY
+     * the legacy voice model/settings from app-private storage:
+     * the two voice preference keys, the `<filesDir>/voice/`
+     * model directory (model + .part + .verified stamp), and the
+     * voice notification channels with any of their still-posted
+     * notifications. Pairing, pause, SAF root, control toggle,
+     * approval rules and the audit log are untouched. Idempotent
+     * and cheap once done; safe to call from every entry point.
+     * Symlinks are never followed: a symlinked `voice` entry is
+     * unlinked itself, its target is left alone.
      */
-    fun voiceLanguage(ctx: Context): String? =
-        prefs(ctx).getString(KEY_VOICE_LANGUAGE, null)
-
-    fun setVoiceLanguage(ctx: Context, code: String) {
-        val normalized = VoiceLanguage.normalize(code) ?: return
-        prefs(ctx).edit().putString(KEY_VOICE_LANGUAGE, normalized).apply()
+    fun removeLegacyVoiceData(ctx: Context) {
+        val appCtx = ctx.applicationContext
+        var removed = false
+        val store = prefs(appCtx)
+        val legacyKeys = listOf("voice_language", "voice_tts_reply")
+        if (legacyKeys.any { store.contains(it) }) {
+            val editor = store.edit()
+            legacyKeys.forEach { editor.remove(it) }
+            editor.apply()
+            removed = true
+        }
+        val filesDir = appCtx.filesDir
+        val voiceDir = File(filesDir, "voice")
+        if (voiceDir.exists() || java.nio.file.Files.isSymbolicLink(voiceDir.toPath())) {
+            // Only ever delete the exact app-private voice dir.
+            val canonicalParent = voiceDir.canonicalFile.parentFile
+            if (java.nio.file.Files.isSymbolicLink(voiceDir.toPath()) ||
+                canonicalParent == filesDir.canonicalFile
+            ) {
+                removed = deleteTreeNoFollow(voiceDir) || removed
+            }
+        }
+        val nm = appCtx.getSystemService(NotificationManager::class.java)
+        if (nm != null) {
+            val legacyChannels = setOf("voice", "voice_heard", "voice_replies")
+            try {
+                for (active in nm.activeNotifications) {
+                    if (active.notification.channelId in legacyChannels) {
+                        nm.cancel(active.id)
+                        removed = true
+                    }
+                }
+            } catch (ignored: Exception) {
+                // Channel deletion below still applies.
+            }
+            for (channel in legacyChannels) {
+                if (nm.getNotificationChannel(channel) != null) {
+                    nm.deleteNotificationChannel(channel)
+                    removed = true
+                }
+            }
+        }
+        if (removed) {
+            AuditLog.get(appCtx).log(
+                "migration", "v0.5.0 voice removal",
+                "legacy voice model/settings deleted",
+            )
+        }
     }
 
-    /** Effective pinned language for a voice session. */
-    fun effectiveVoiceLanguage(ctx: Context): String =
-        VoiceLanguage.resolve(
-            voiceLanguage(ctx),
-            java.util.Locale.getDefault().language,
-        )
-
-    /**
-     * Speak Muse's voice replies aloud with the phone's local
-     * TTS engine (v0.4.1). Default OFF; reply text never leaves
-     * the device for speech.
-     */
-    fun isVoiceTtsReplyEnabled(ctx: Context): Boolean =
-        prefs(ctx).getBoolean(KEY_VOICE_TTS_REPLY, false)
-
-    fun setVoiceTtsReplyEnabled(ctx: Context, enabled: Boolean) {
-        prefs(ctx).edit().putBoolean(KEY_VOICE_TTS_REPLY, enabled).apply()
+    /** Recursive delete that unlinks symlinks instead of following. */
+    private fun deleteTreeNoFollow(file: File): Boolean {
+        var ok = true
+        if (!java.nio.file.Files.isSymbolicLink(file.toPath()) &&
+            file.isDirectory
+        ) {
+            file.listFiles()?.forEach { child ->
+                if (!deleteTreeNoFollow(child)) ok = false
+            }
+        }
+        if (!file.delete()) ok = false
+        return ok
     }
 
     fun safTreeUri(ctx: Context): String? = prefs(ctx).getString(KEY_SAF_URI, null)
@@ -365,7 +406,7 @@ object ConsentManager {
     /**
      * Record one card decision (v0.4.0). First decision wins.
      * Remembered choices create their rule here, from the card
-     * surface that was tapped; notification/voice surfaces cannot
+     * surface that was tapped; notification surfaces cannot
      * create rules (the engine refuses them) and the shade only
      * ever passes once-only choices. Deny+pause pauses the agent
      * and stops any control session immediately.
@@ -477,9 +518,8 @@ object ConsentManager {
         try {
             // Flexible approval (v0.4.0): an exact-match remembered
             // rule decides without a card. Never-remember targets
-            // always fall through to the card. Voice never calls
-            // this with a rememberable target to skip consent, and
-            // the engine refuses voice-surface checks regardless.
+            // always fall through to the card. Only the signed
+            // network surface may use a remembered approval.
             if (target != null && target.rememberable) {
                 when (val check = ApprovalRuleStore.check(
                     appCtx, target, RuleEngine.SURFACE_NETWORK,

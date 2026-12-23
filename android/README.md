@@ -1,4 +1,4 @@
-# MuseME for Android — v0.4.4 companion + screen control + realtime free-form voice + flexible approval
+# MuseME for Android — v0.5.0 companion + screen control + flexible approval
 
 Let your Muse work on your phone too — over your private tailnet, with
 your consent. This is the Tier 1 companion plus Tier 2 screen
@@ -152,7 +152,7 @@ No notification access and no shell yet (later tiers).
   revoke-one and revoke-all (revoke-all restores
   ask-every-time). Pairing a new Muse or revoking the paired
   one clears all rules. Notification-shade Approve/Deny stay
-  **once-only** (no rule creation from the shade), and voice can
+  **once-only** (no rule creation from the shade),
   never create or use a remembered approval to skip consent. A
   rule-approved launch/clipboard shows no card; the action still
   runs through a brief foreground trampoline activity (Android
@@ -295,193 +295,9 @@ are never worked around. No control while the screen is locked —
 the lock is never bypassed.
 
 
-## Voice push-to-talk (realtime session + free-form voice inbox, v0.4.4)
+## Voice removed (v0.5.0)
 
-Hold the voice button (or tap, speak, tap again) and **talk
-naturally, like to a human** — English, French or Arabic
-(dialect as transcribed) in the pinned language. There is no
-command list to memorize and no "I don't know this command":
-
-- **Instant local ack (v0.4.4)**: pressing the voice button
-  acknowledges immediately on the phone (listening/sent state)
-  and fires the speaking alert that wakes/prewarms Muse while
-  you are still talking — you never talk into silence while
-  Muse wakes. The local ack is not Muse working, not consent
-  and not execution.
-- **Local fast-path only**: "status", "pause agent" and "stop
-  screen control" (and their FR/AR forms) run instantly on the
-  phone. Everything else — including a simple "open <app>",
-  which Muse fast-paths by launching the package already
-  known/confirmed on this phone, with no screenshot/discovery
-  detour — is executed by Muse from the final transcript,
-  through the normal consent gates.
-- **Everything else is forwarded to your paired Muse** through
-  the on-device **voice inbox**: the app shows
-  `Sent to Muse: "<transcript>"`, Muse polls the inbox,
-  interprets the utterance naturally, and acts through its
-  existing tools. Sensitive actions (launch, clipboard, screen
-  control, pairing…) still hit the consent card / remembered
-  rules exactly as network requests do — **a voice utterance is
-  never consent and can never approve a card**, create a rule,
-  or use a remembered approval to skip consent. A destructive
-  or ambiguous interpretation comes back as a confirmation
-  question in the app, answered with a tap (Confirm / Cancel),
-  never by voice. Muse's text reply arrives as a notification
-  and in the voice card (activity capsule too, while a control
-  session runs).
-
-Voice inbox protocol (exact Windows parity; signed, pause
-blocks it; `status` reports `pending_voice`, `voice_working`,
-`voice_replies`, plus `rules_count` / `rules_last_used_at`):
-
-- `POST /v1/voice/inbox` (device) `{transcript, language?,
-  confidence?, source?}` → `{ok, id, status:"pending",
-  expires_at}`
-- `GET /v1/voice/inbox` (client) → `{ok, pending:[item],
-  pending_voice}` — polling never acks
-- `POST /v1/voice/ack` (client) `{id}` → `{ok, id,
-  status:"working", item}` — idempotent claim
-- `POST /v1/voice/reply` (client) `{id, text}` → `{ok, id,
-  status:"replied"}` — **transcript deleted immediately**
-- `GET /v1/voice/replies` (device) → `{ok, replies:[item],
-  pending_voice, voice_working}`
-- `POST /v1/voice/delivered` (device) `{id}` — deletes after
-  showing
-- `POST /v1/voice/cancel` (device) `{id}` or `{all:true}` →
-  `{ok, cancelled}`
-- Same operations as `/v1/session` kinds `voice_inbox` (list),
-  `voice_ack`, `voice_reply`, `voice_replies`,
-  `voice_delivered`, `voice_cancel`.
-- Item: `{id, transcript, language, confidence, source, status,
-  created_at, expires_at, reply?}`;
-  `pending → working → replied → deleted`.
-
-Realtime voice session (v0.4.4) sits in front of the inbox:
-push-to-talk start **immediately** creates a speaking session —
-the speaking alert — so Muse sees `speaking_alert: true` plus
-the `voice_session` object on its next `GET /v1/status` poll
-(status works while paused) or `GET /v1/voice/session`, before
-any transcript exists. While you speak, **partial transcript
-chunks** stream into the session with a monotonic `seq`
-(bundled whisper transcribes the growing window on a side
-thread every ~1.6 s of new audio, one partial in flight; the
-system recognizer's partials are forwarded as they arrive), a
-**heartbeat** every 2 s keeps the alert alive (it expires
-after 20 s without one), and the **final** transcript
-transitions `speaking → final` and is queued in the voice
-inbox above — the inbox is the fallback/delivery path if Muse
-was not watching the partials, and ack/reply/delivered are
-unchanged. Cancel (button or listening notification) and
-recognition errors are explicit session states and delete any
-partial transcript. Muse's reply still arrives as a
-notification + in-app (transcript deleted on reply, session
-included); an optional **"Speak Muse's replies aloud"** toggle
-in the voice card (off by default) reads replies with the
-phone's local text-to-speech engine — reply text never leaves
-the device for speech, and a missing TTS voice stays silent.
-Audio is captured and transcribed on this phone only; only
-transcript text reaches the session store, memory-only, capped
-at 2000 chars, 30-minute expiry, audit length + SHA-256 only.
-Muse receives the alert/partials/final through the held
-`GET /v1/voice/wait` long-poll (status / session GET remain as
-fallbacks): the **speaking** event wakes and prewarms Muse,
-partials let it prepare the likely intent with no side
-effects, and only the **final** transcript is executed.
-Duplicate events/retries for one session are deduped to a
-single execution, and each stage (speaking / first partial /
-final / Muse ack / reply) is timestamped so latency can be
-attributed (phone, tailnet, Muse waking, execution). Honest
-limit: there is no direct push-wake endpoint a phone can call
-on Muse, so prewarm overlaps Muse's wake with your speech but
-cannot eliminate it — a very short utterance can finish before
-Muse is ready, and the instant local ack covers that gap.
-Whisper partials are best-effort and may lag or revise; the
-final transcript is authoritative.
-
-Voice session protocol (signed, pause blocks the session
-endpoints; on-device push-to-talk writes the same store
-directly, the POSTs are the wire-parity path):
-
-- `POST /v1/voice/session/start` (device) `{id?, language?,
-  source?}` → `{ok, id, state:"speaking", speaking_alert:true,
-  session}` — `409` if a session is already speaking
-- `POST /v1/voice/session/partial` (device) `{id, seq?,
-  transcript|text}` → `{ok, id, seq, session}` — stale `seq`
-  rejected `409`; identical text only refreshes the heartbeat
-- `POST /v1/voice/session/final` (device) `{id, seq?,
-  transcript|text, confidence?, language?}` → `{ok, id,
-  state:"final", inbox_id, session}` — also enqueues the voice
-  inbox exactly once (duplicate final is idempotent)
-- `POST /v1/voice/session/cancel` (device) `{id}` → `{ok, id,
-  state:"cancelled", cancelled:true}` (also cancels a queued
-  inbox item from that session)
-- `POST /v1/voice/session/heartbeat` (device) `{id}` → `{ok,
-  id, state:"speaking", heartbeat_at, session}`
-- `GET /v1/voice/session` (client) → `{ok, speaking_alert,
-  voice_session: session|null, sessions:[session],
-  pending_voice}`
-- Same operations as `/v1/session` kinds `voice_session`
-  (get), `voice_session_start`, `voice_session_partial`,
-  `voice_session_final`, `voice_session_cancel`,
-  `voice_session_heartbeat`.
-- Session: `{id, state, status, speaking_alert, language,
-  source, seq, partial_transcript, transcript, confidence,
-  created_at, updated_at, heartbeat_at, expires_at, inbox_id?,
-  reply?}`; `speaking → final → replied`, or
-  `cancelled|error|expired`. `status` also reports
-  `speaking_alert`, `voice_session_state` and `voice_session`.
-
-Privacy: the queue is **memory-only** (never persisted; agent/
-process restart empties it), max 20 items, transcript/reply
-≤ 2000 chars, **30-minute expiry renewed at every state
-change**, reply deletes the transcript at once, delivered/
-cancel deletes the item, and the audit log records length +
-SHA-256 only. If no Muse is paired, the agent is stopped, or
-it is paused, the request waits in the inbox and the app says
-so. The local fast-path (status/pause/stop, EN/FR/AR) is
-confidence-gated: a low-confidence match is forwarded, not run
-locally on a guess.
-
-Recognition is **on-device only**, in a pinned language
-(EN / FR / AR selector in the voice card, persisted; default from
-the phone locale when supported, else English). Two engines, in
-order:
-
-1. **Bundled whisper** (default when ready): whisper.cpp running
-   the tiny model (`ggml-tiny-q5_1.bin`) on the phone. The model
-   is a one-time ~31 MB download from Hugging Face
-   (`ggerganov/whisper.cpp`) into app-private storage
-   (`files/voice/`), streamed to a `.part` file and only renamed
-   into place after its pinned size (32,152,673 bytes) and
-   SHA-256
-   (`818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7`)
-   verify; a size+mtime stamp then avoids re-hashing on every
-   check. Download shows progress and can be cancelled; the model
-   can be deleted from the voice card. This is what makes voice
-   work on phones with no system recognizer (e.g. ColorOS).
-   Capture is 16 kHz mono via `AudioRecord`, max 10 s, held in
-   memory only and discarded after transcription. An energy/VAD
-   gate runs before the engine (refuse when RMS < 0.005 or peak
-   < 0.02, float PCM) because whisper hallucinates on silence
-   (host test: 3 s of silence transcribed as "you"); leading/
-   trailing silence is trimmed with 150 ms padding. If the native
-   library fails to load, voice falls back to the system
-   recognizer or refuses with the load error in the reason.
-2. **System on-device recognizer** (Android 12+ with an offline
-   voice pack installed), `EXTRA_PREFER_OFFLINE`, pinned
-   language.
-
-If neither engine is ready, voice refuses with a message telling
-you to download the model — there is no cloud recognition
-fallback and no setting to enable one. The voice card always
-shows the microphone permission state, the active engine, the
-pinned language and the model state (missing / downloading % /
-checking / ready / failed).
-
-**Licence:** whisper.cpp and the Whisper model are MIT-licensed
-(© OpenAI for Whisper; whisper.cpp by Georgi Gerganov and
-contributors). The model file is downloaded by the user from
-Hugging Face, not redistributed in the APK.
+Push-to-talk, microphone permission, whisper and voice endpoints were removed for simplicity. Talk to Muse in chat; pairing, files, launch, clipboard, consent and screen control are unchanged. Legacy app-private voice model/settings are deleted on first run; pairing/grants are preserved.
 
 ## Known limits
 

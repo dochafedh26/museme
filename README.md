@@ -4,18 +4,18 @@
 
 <img src="docs/screenshots/museme-demo.gif" width="900" alt="MuseME demo: consent card, glowing screen-control frame, Android overlay, security model">
 
-**Give your Muse arms, eyes and ears on your machine — over your private tailnet, with your consent.**
+**Give your Muse arms and eyes on your machine — over your private tailnet, with your consent.**
 
 *MuseME = Muse + ME: your Muse, personally connected to your machine.*
 
-**You always talk to Muse, not to MuseME.** Muse is the brain; MuseME is only its arms, eyes and ears on your Windows PC and Android phone. MuseME has no intelligence and makes no decisions: once you pair it, your Muse can read and write files in a shared workspace folder, run builds and tests, launch installers and apps in your desktop session, hear you push-to-talk, and — only if you explicitly enable it — see your screen and drive the mouse and keyboard, with a visible red frame the whole time. The `museme-client` CLI is the internal nerve Muse uses; you are not expected to run it.
+**You always talk to Muse, not to MuseME.** Muse is the brain; MuseME is only its arms and eyes on your Windows PC and Android phone. MuseME has no intelligence and makes no decisions: once you pair it, your Muse can read and write files in a shared workspace folder, run builds and tests, launch installers and apps in your desktop session and — only if you explicitly enable it — see your screen and drive the mouse and keyboard, with a visible red frame the whole time. The `museme-client` CLI is the internal nerve Muse uses; you are not expected to run it.
 
 Everything runs over your private [Tailscale](https://tailscale.com) network. Nothing is exposed to the public internet, every request is cryptographically signed, and anything sensitive stops and asks you first with a popup on your own screen.
 
 > [!IMPORTANT]
 > **MuseME is an independent, community project. It is not affiliated with, endorsed by, or supported by Meta.** "Muse" is Meta's product; MuseME is a third-party companion tool built by a Muse user, for Muse users. Use it at your own risk, and read [SECURITY.md](SECURITY.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) before installing.
 
-**Version:** 1.2.3 — voice-latency release (wake-on-speaking prewarm + two-stage listener, below); Windows proven on a clean Windows 11 VM, Android v0.4.4 companion is alpha. **Windows voice is beta** (real-mic capture not yet live-tested; Android realtime voice proven). Unsigned build: SmartScreen warning expected.
+**Version:** 1.3.0 — voice removed for simplicity (see CHANGELOG); Windows proven on a clean Windows 11 VM, Android v0.5.0 companion is alpha. Unsigned build: SmartScreen warning expected.
 
 ## Features
 
@@ -31,7 +31,6 @@ Everything runs over your private [Tailscale](https://tailscale.com) network. No
 - **Assisted Tailscale setup** — if Tailscale is missing or signed out, the Setup wizard can download the official installer, verify its Authenticode signature is Tailscale's, run it, open sign-in, and wait for your tailnet address before continuing. Your credentials are never touched.
 - **Opt-in update checks** — the tray checks `dochafedh26/museme` daily and notifies; installing always needs your consent card click, and the downloaded Setup is SHA-256-verified against the release `SHA256SUMS` before it runs. Never silent, never a downgrade.
 - **Address refresh** — if your PC's tailnet IP changes, the tray notices, updates itself, and pairing codes always carry the current address.
-- **Voice — talk to Muse (v1.2, latency-tuned in 1.2.2/1.2.3)** — tray menu or Ctrl+Alt+M, local speech recognition only (whisper.cpp sidecar or Windows SAPI; Android on-device recognizer). Talk like a human (EN/FR/AR/dialect): the transcript goes to Muse via a memory-only voice inbox, Muse interprets it naturally and replies on the device. Only stop/pause/status execute locally; everything else is forwarded, never "unknown command". **Latency flow (1.2.2/1.2.3):** the speaking alert wakes/prewarms Muse while you are still talking, partial transcripts let Muse *prepare* the likely intent, and only the final transcript is executed; the device gives an instant local ack so you are never talking into silence, a simple "open <app>" final fast-paths to the package already known on that device, duplicate session events are deduped to one execution, and each stage carries a latency timestamp so a slow reply can be attributed (device, tailnet, Muse waking, or the action itself). **1.2.3:** the client listener is two-stage — background `voice-wait` wakes on `speaking`, then foreground `voice-wait -until final,cancelled` rides one keep-alive connection through partials (no respawn/re-handshake per stage; `-stream` NDJSON for persistent listeners), Muse holds a 30 s keep-warm window after replying so follow-ups skip brain cold-start, Windows cancels a stale partial whisper pass on stop, partials run every 1.8 s, and reply polling tightens to 500 ms while a request is pending/working. The first cold turn still pays Muse brain wake — no device can eliminate that. Voice is input only: it can never approve a consent prompt, create/use an approval rule, or elevate. No wake word, no always-listening, no cloud fallback. See [docs/VOICE.md](docs/VOICE.md) and [docs/VOICE-REALTIME.md](docs/VOICE-REALTIME.md).
 - **Pause & read-only switches** — freeze everything, or allow reads but no writes/exec, from the tray menu.
 
 ## How it works
@@ -41,9 +40,8 @@ flowchart LR
     User["You<br/>talk to Muse"] --> Muse
     subgraph VM["Muse VM (Linux) — the brain"]
         Muse["Muse<br/>understands, decides, replies"] --> Client["museme-client<br/>internal nerve, Ed25519 key"]
-        Listener["voice listener<br/>sleeping long-poll, wakes Muse"] --> Muse
     end
-    subgraph PC["Your Windows PC / Android — arms, eyes, ears"]
+    subgraph PC["Your Windows PC / Android — arms and eyes"]
         Agent["museme-agent.exe<br/>runs as non-admin user 'museme'<br/>TLS, tailnet-only :8765"]
         Tray["museme-tray.exe<br/>your desktop session"]
         Roots[("Shared folder(s)<br/>e.g. %USERPROFILE%\MuseMEWorkspace")]
@@ -61,34 +59,7 @@ In short:
 1. The **agent** runs on Windows as a dedicated non-admin user and listens only on your Tailscale interface.
 2. The **tray app** runs in your session. It owns consent popups, screen control, pairing, and the watchdog.
 3. The **client** runs on the Muse VM as Muse's internal nerve — not a user CLI. It pins the agent's TLS certificate fingerprint and signs every request with the private key created at pairing time. Unsigned, replayed, or stale requests are rejected.
-4. **Voice wake, honestly:** you push-to-talk to Muse; MuseME (ears) sends a speaking alert the moment you press, then partials, then the final transcript. Muse has no direct push-wake endpoint a phone/PC can call, so a tiny sleeping listener on the Muse side holds one long-poll connection and wakes Muse on the **speaking** alert — no busy polling, and Muse is not awake watching. Waking Muse still takes real time (the "brain wake"); starting it at press time overlaps that wake with you speaking, which hides most of it on a normal-length sentence, but a very short utterance can still finish before Muse is ready — the instant on-device acknowledgement covers that gap, and MuseME does not claim an instant reply. If Muse ever exposes a wake/webhook endpoint, the listener can disappear.
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the protocol and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for what this does and does not protect against.
-
-## Requirements
-
-- **Windows 10 or 11** (64-bit) on the PC you want Muse to work on.
-- **[Tailscale](https://tailscale.com/download)** on that PC, signed in to your tailnet — or let the Setup wizard install it for you (you still sign in yourself). Your Muse VM must join the same tailnet (Muse's Tailscale connector).
-- **Muse**, with shell access on its VM, to run the client.
-- Administrator rights on the PC for the one-time setup (creating the `museme` user, firewall rule, and scheduled tasks). Day-to-day operation needs no admin rights.
-
-## First: put both sides on the same tailnet
-
-MuseME only works when this PC and your Muse VM are in the **same private Tailscale network (tailnet)**. Three steps, once:
-
-```text
-[Windows PC + Tailscale] ──►  your private tailnet  ◄── [Muse VM + Tailscale connector]
-```
-
-| 1. This PC | 2. Your Muse | 3. Check both |
-|---|---|---|
-| Install Tailscale and sign in — or let MuseME Setup install it for you and open sign-in. You always sign in yourself; Setup never sees your password. | Ask your Muse to connect its **Tailscale connector** to the same tailnet/account as the PC, and approve the connection if Muse asks. | Tailscale on the PC shows **Connected**, and Muse confirms its VM is on the same tailnet. Different accounts/tailnets cannot see each other — that is the most common setup failure. |
-
-Then run Setup below. Setup handles the PC side only; it cannot sign in to Tailscale for you or connect your Muse VM.
-
-## Install
-
-1. Download `MuseME-Setup-1.2.3.exe` from the [latest release](../../releases) and verify it against `SHA256SUMS` from the same release.
+1. Download `MuseME-Setup-1.2.4.exe` from the [latest release](../../releases) and verify it against `SHA256SUMS` from the same release.
 2. Run it and approve the UAC prompt. The wizard will:
    - check Tailscale; if it's missing or signed out, offer **"Install Tailscale for me"** (official installer, signature-verified, then sign-in opens and the wizard waits for your tailnet address) or let you install it manually and click recheck;
    - ask which folder to share with Muse (default: `%USERPROFILE%\MuseMEWorkspace`);

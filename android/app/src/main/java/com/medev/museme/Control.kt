@@ -198,7 +198,11 @@ object ControlManager {
     fun stopProjectionQuietly(proj: MediaProjection?) {
         if (proj == null) return
         suppressProjectionStopUntilMs = System.currentTimeMillis() + 3000
-        stopProjectionQuietly(proj)
+        try {
+            proj.stop()
+        } catch (ignored: Exception) {
+            // Already stopped by the system; nothing to release.
+        }
     }
 
     private fun teardownCapture() {

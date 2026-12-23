@@ -420,7 +420,7 @@ func TestClockSkewWarning(t *testing.T) {
 func TestMuseOnboardingPromptUnpaired(t *testing.T) {
 	p := MuseOnboardingPrompt(`C:\Users\me\MuseMEWorkspace`, false)
 	for _, want := range []string{
-		"You are the brain; MuseME is only your arms, eyes and ears",
+		"You are the brain; MuseME is only your arms and eyes",
 		"https://github.com/dochafedh26/museme/blob/v" + Version + "/skill/SKILL.md",
 		"museme-client " + Version,
 		"https://github.com/dochafedh26/museme/releases/tag/v" + Version,

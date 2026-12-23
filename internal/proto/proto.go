@@ -22,7 +22,7 @@ const (
 )
 
 // CanonicalPath strips query/fragment: servers verify r.URL.Path only,
-// so signing "?after=0&timeout=55" (voice-wait) broke auth live in rc2.
+// so signing "?after=0&timeout=55" broke auth live in rc2.
 func CanonicalPath(path string) string {
 	if i := strings.IndexAny(path, "?#"); i >= 0 {
 		return path[:i]

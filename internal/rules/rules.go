@@ -10,8 +10,7 @@
 // Hard-coded never-remember categories (elevation, delete, git
 // push, screen-control start, pairing, credential access, anything
 // outside approved roots, software install) can never create or use
-// a rule — allow or deny — so they always get a fresh click. Voice
-// can never create or use a rule either: voice is input only.
+// a rule — allow or deny — so they always get a fresh click.
 //
 // Rules live only on the agent side (rules.json beside the agent
 // config, in the protected install dir), never synced. Session
@@ -188,7 +187,7 @@ type Rule struct {
 	Effect     Effect     `json:"effect"`
 	Scope      Scope      `json:"scope"`
 	CreatedAt  time.Time  `json:"created_at"`
-	CreatedBy  string     `json:"created_by"` // surface, e.g. "windows-tray"; never "voice"
+	CreatedBy  string     `json:"created_by"` // surface, e.g. "windows-tray"
 	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 	MaxUses    int        `json:"max_uses,omitempty"` // 0 = unlimited (until expiry/restart)
 	Uses       int        `json:"uses"`
@@ -270,9 +269,9 @@ func (s *Store) Load() error {
 	changed := false
 	for _, r := range f.Rules {
 		r.Category = CanonicalCategory(r.Category)
-		if r.Scope != Always || NeverRemember(r.Category) || r.CreatedBy == "voice" {
+		if r.Scope != Always || NeverRemember(r.Category) {
 			// Defensive: a hand-edited file cannot smuggle in a
-			// session rule, a never-remember rule, or a voice rule.
+			// session rule or a never-remember rule.
 			changed = true
 			s.log("rule_revoke", ruleDetail(r), "dropped on load: not a persistable rule")
 			continue
@@ -328,16 +327,13 @@ func newID() string {
 }
 
 // Create remembers an exact decision. It refuses never-remember
-// categories and voice as the creating surface. Creating a rule for
+// categories. Creating a rule for
 // a target replaces any existing rule for that exact target (allow
 // replaces deny and vice versa; the replacement is audited).
 func (s *Store) Create(req Request, effect Effect, scope Scope, ttl time.Duration, maxUses int, createdBy string) (Rule, error) {
 	req = req.canonical()
 	if NeverRemember(req.Category) {
 		return Rule{}, fmt.Errorf("category %q can never be remembered", req.Category)
-	}
-	if createdBy == "voice" {
-		return Rule{}, fmt.Errorf("voice can never create approval rules")
 	}
 	if req.TargetHash == "" {
 		return Rule{}, fmt.Errorf("rule needs an exact target hash")
@@ -392,10 +388,9 @@ func (s *Store) Create(req Request, effect Effect, scope Scope, ttl time.Duratio
 // (or snooze) dictates, or "" when the human must be asked. A match
 // counts as a use: Uses/LastUsedAt update, the use is audited, and
 // a rule that hits its max-use limit expires immediately after.
-// source "voice" never uses rules or snoozes.
-func (s *Store) Check(req Request, source string) (Decision, *Rule) {
+func (s *Store) Check(req Request) (Decision, *Rule) {
 	req = req.canonical()
-	if source == "voice" || NeverRemember(req.Category) {
+	if NeverRemember(req.Category) {
 		return "", nil
 	}
 	s.mu.Lock()
@@ -454,9 +449,9 @@ func (s *Store) Check(req Request, source string) (Decision, *Rule) {
 // Snooze records "ask me later" for a rememberable exact target.
 // Never-remember categories are not snooze-suppressed: the current
 // request is denied as snoozed, the next one prompts fresh.
-func (s *Store) Snooze(req Request, source string) {
+func (s *Store) Snooze(req Request) {
 	req = req.canonical()
-	if source == "voice" || NeverRemember(req.Category) {
+	if NeverRemember(req.Category) {
 		return
 	}
 	s.mu.Lock()
@@ -504,7 +499,7 @@ func (s *Store) ApplyChoice(req Request, choice Choice, createdBy string) (Decis
 		// Pausing is the caller's job (agent config); no rule.
 		return DeniedOnce, nil, nil
 	case AskLater:
-		s.Snooze(req, createdBy)
+		s.Snooze(req)
 		return Snoozed, nil, nil
 	default:
 		return DeniedOnce, nil, fmt.Errorf("unknown approval choice %q", choice)

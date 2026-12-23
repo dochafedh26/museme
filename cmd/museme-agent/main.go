@@ -536,9 +536,7 @@ func (m *approvalManager) decide(id string, approve bool) bool {
 // gateRequest is one exact thing needing consent. Callers run hard
 // policy first (roots/protected/denylist/readonly/pause); the gate
 // then checks remembered rules, and only asks the tray when no rule
-// decides. Voice never reaches this gate (voice is tray-local input
-// with its own once-only confirmation card), and the rule store
-// itself refuses voice-created/used rules as a second line.
+// decides.
 type gateRequest struct {
 	Kind     string // exec|launch|control_start|exec_elevated|clipboard_write|pair
 	Category string // canonical
@@ -629,7 +627,7 @@ func (s *Server) gate(req gateRequest) gateResult {
 		TargetHash: rules.HashTarget(category, req.Canonical),
 	}
 	store := s.ruleStore()
-	if decision, rule := store.Check(ruleReq, "client"); decision != "" {
+	if decision, rule := store.Check(ruleReq); decision != "" {
 		// Rule use/expiry already audited by the store.
 		return gateResult{Decision: decision, Rule: rule}
 	}
@@ -698,9 +696,6 @@ type Server struct {
 	// Flexible-approval rules (v1.2), opened lazily by ruleStore.
 	rulesOnce  sync.Once
 	rulesStore *rules.Store
-	// Voice inbox (v1.2), memory-only, opened lazily by voiceBox.
-	voiceOnce  sync.Once
-	voiceStore *voiceInbox
 	// Tray-reported screen-control master toggle, so control_start
 	// can be refused before showing a card the tray would deny.
 	// Unknown (old tray) means: card first, tray re-checks.
@@ -943,12 +938,6 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request, _ []byte) 
 	} else {
 		out["rules_last_used_at"] = ""
 	}
-	pendingVoice, voiceWorking, voiceReplies := s.voiceBox().counts()
-	out["pending_voice"] = pendingVoice
-	out["voice_working"] = voiceWorking
-	out["voice_replies"] = voiceReplies
-	out["voice_speaking"] = voiceRT().Speaking()
-	addVoiceLatencyStatus(out, s)
 	s.screenMu.Lock()
 	if s.screenKnown {
 		out["screen_control_allowed"] = s.screenAllowed
@@ -1664,8 +1653,7 @@ type sessionRequest struct {
 	Text string `json:"text,omitempty"`
 	// Preapproved: the agent already ran the consent gate (card or
 	// rule) for launch/control_start/exec_elevated/clipboard_write;
-	// the tray executes without a second card. Tray-local paths
-	// (voice) never set it, so their cards stay.
+	// the tray executes without a second card.
 	Preapproved bool   `json:"preapproved,omitempty"`
 	Decision    string `json:"decision,omitempty"`
 	// activity: capsule update for the control overlay.
@@ -2663,27 +2651,6 @@ func serve(cfgPath string) error {
 	mux.HandleFunc("/v1/session", s.auth(true, "client", s.handleSession))
 	mux.HandleFunc("/v1/session/pending", s.auth(true, "tray", s.handleSessionPending))
 	mux.HandleFunc("/v1/session/result", s.auth(true, "tray", s.handleSessionResult))
-	// Voice inbox: device (tray role) posts transcripts and picks
-	// up replies; paired Muse (client role) polls/acks/replies.
-	// All work while paused so Muse can answer "I'm paused" — the
-	// actions a transcript asks for still hit pause/consent gates.
-	mux.HandleFunc("/v1/voice/inbox", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			s.auth(true, "tray", s.handleVoiceInboxPost)(w, r)
-		} else {
-			s.auth(true, "client", s.handleVoiceInboxList)(w, r)
-		}
-	})
-	mux.HandleFunc("/v1/voice/ack", s.auth(true, "client", s.handleVoiceAck))
-	mux.HandleFunc("/v1/voice/reply", s.auth(true, "client", s.handleVoiceReply))
-	mux.HandleFunc("/v1/voice/replies", s.auth(true, "tray", s.handleVoiceReplies))
-	mux.HandleFunc("/v1/voice/delivered", s.auth(true, "tray", s.handleVoiceDelivered))
-	mux.HandleFunc("/v1/voice/cancel", s.auth(true, "tray", s.handleVoiceCancel))
-	mux.HandleFunc("/v1/voice/session/start", s.auth(true, "tray", s.handleVoiceSession("speaking")))
-	mux.HandleFunc("/v1/voice/session/partial", s.auth(true, "tray", s.handleVoiceSession("partial")))
-	mux.HandleFunc("/v1/voice/session/final", s.auth(true, "tray", s.handleVoiceSession("final")))
-	mux.HandleFunc("/v1/voice/session/cancel", s.auth(true, "tray", s.handleVoiceSession("cancelled")))
-	mux.HandleFunc("/v1/voice/wait", s.auth(true, "client", s.handleVoiceWait))
 
 	srv := &http.Server{
 		Addr:              addr,

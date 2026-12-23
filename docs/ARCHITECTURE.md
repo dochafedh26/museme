@@ -90,11 +90,6 @@ tray key cannot call client endpoints.
 | `GET /v1/rules` | tray | Approval rules list + count/last-used (client cannot list/revoke). |
 | `POST /v1/rules/revoke` | tray | Revoke one rule (`{id}`) or all (`{all:true}`). |
 | `POST /v1/rules/clear-session` | tray | Tray-restart signal: drop session rules + snoozes. |
-| `POST /v1/voice/inbox` | tray | Post a free-form voice transcript for Muse (memory-only, 30-min expiry). |
-| `GET /v1/voice/inbox` | client | Muse polls pending/working voice requests. |
-| `POST /v1/voice/ack` / `reply` | client | Muse marks working / answers (transcript deleted on reply). |
-| `GET /v1/voice/replies` | tray | Undelivered replies + waiting/working counts. |
-| `POST /v1/voice/delivered` / `cancel` | tray | Confirm reply shown (deletes item) / cancel pending. |
 | `POST /v1/control` | tray | Set paused / mode / approvals-enabled / screen-control master toggle. |
 
 Request/response bodies are JSON. Errors are `{"error": "..."}` with an
@@ -116,7 +111,6 @@ start, pairing, credential, outside roots, install) always card.
 Responses carry `decision` (approved_once / approved_by_rule /
 denied_once / denied_always / snoozed). Approved session requests
 reach the tray `preapproved` and execute without a second card;
-tray-local paths (voice fast-path) never set that flag.
 
 ### Session requests
 

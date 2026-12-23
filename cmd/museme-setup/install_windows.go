@@ -30,6 +30,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode/utf16"
+
+	"museme/internal/migrate"
 )
 
 type Paths struct {
@@ -424,6 +426,22 @@ func (e *engine) install() (*InstallResult, error) {
 	}
 	res.Fingerprint = fingerprint
 	res.Paired = paired
+	// v1.3.0 removed voice: delete the whisper sidecar/model a
+	// pre-1.3.0 tray downloaded into <TrayDir>\voice and strip
+	// the voice keys from tray.json (the merge above already
+	// rewrites tray.json without them; this also covers the
+	// files). Only MuseME's own voice files are removed — see
+	// internal/migrate. Tray is stopped at this point, so the
+	// sidecar is not locked. Best-effort: a leftover file must
+	// not fail the install; the tray retries on startup.
+	if removed, stripped, merr := migrate.CleanupTrayDir(p.TrayDir); merr != nil {
+		e.logf("  voice migration cleanup: %v", merr)
+		res.Warnings = append(res.Warnings,
+			"could not remove all legacy voice files: "+merr.Error())
+	} else if len(removed) > 0 || stripped {
+		e.logf("  voice migration cleanup: removed %d voice file(s), config keys stripped=%v",
+			len(removed), stripped)
+	}
 	detail := "TLS fingerprint " + ShortFingerprint(fingerprint) + "…; approvals ON, screen control OFF, watchdog ON"
 	if paired {
 		detail += "; existing pairing kept"
