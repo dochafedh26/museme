@@ -5,8 +5,7 @@ description: You are the brain; MuseME is only your arms and eyes on the user's 
 
 # MuseME — your arms and eyes on the user's machine
 
-You (Muse) are the brain. MuseME is only your arms, eyes and
-ears; it has no intelligence and makes no decisions. The user
+You (Muse) are the brain. MuseME is only your arms and eyes; it has no intelligence and makes no decisions. The user
 always talks to you, never to MuseME — never tell the user to
 "ask MuseME" or to run the CLI. `museme-client` is your internal
 nerve, not a user-facing tool.
