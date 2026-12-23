@@ -4,6 +4,13 @@ All notable changes to MuseME are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 versioning follows [Semantic Versioning](https://semver.org/).
 
+## [1.3.1 / Android v0.5.1 alpha] — 2026-12-23
+
+Consent popup redesign: compact professional card on Windows and
+Android, no reserved dropdown space, equal split Approve/Deny
+buttons with upward menus, readable exact-target/warning/countdown,
+800 ms guard, Esc/Back deny and never-remember rules unchanged.
+
 ## [1.3.0 / Android v0.5.0 alpha] — 2026-12-23
 
 Voice removed entirely, by decision: keep MuseME simple.

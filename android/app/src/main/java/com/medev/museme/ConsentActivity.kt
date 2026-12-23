@@ -43,7 +43,7 @@ class ConsentActivity : Activity() {
             }
             val now = System.currentTimeMillis()
             val remainingSec = ((pending.deadlineMs - now) / 1000).coerceAtLeast(0)
-            countdownView.text = "Auto-deny in ${remainingSec}s"
+            countdownView.text = "Auto-deny in ${remainingSec / 60}:${(remainingSec % 60).toString().padStart(2, '0')}"
             val guardDone = ConsentGuard.approveAllowed(
                 maxOf(shownAtMs, pending.createdMs), now,
             )
@@ -167,9 +167,9 @@ class ConsentActivity : Activity() {
         root.setPadding(pad, pad, pad, pad)
 
         val card = Ui.card(this)
-        card.addView(Ui.body(this, "MuseME — consent required", muted = true))
+        card.addView(Ui.body(this, "MUSEME  ·  CONSENT REQUIRED", muted = true))
         card.addView(Ui.spacer(this, 8))
-        titleView = Ui.title(this, "", 24f)
+        titleView = Ui.title(this, "", 21f)
         card.addView(titleView)
         card.addView(Ui.spacer(this, 12))
 
@@ -178,8 +178,14 @@ class ConsentActivity : Activity() {
         val detailScroll = ScrollView(this)
         detailScroll.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            Ui.dp(this, 220),
+            Ui.dp(this, 180),
         )
+        detailScroll.setPadding(Ui.dp(this, 14), Ui.dp(this, 12), Ui.dp(this, 14), Ui.dp(this, 12))
+        detailScroll.background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = Ui.dp(applicationContext, 14).toFloat()
+            setColor(Ui.CODE_BG)
+            setStroke(Ui.dp(applicationContext, 1), Ui.CARD_BORDER)
+        }
         detailScroll.addView(detailView)
         card.addView(detailScroll)
         card.addView(Ui.spacer(this, 12))

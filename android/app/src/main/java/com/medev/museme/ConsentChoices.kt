@@ -117,7 +117,7 @@ class ConsentChoicesView(
         )
         denyButton.layoutParams = LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f,
-        ).apply { leftMargin = Ui.dp(ctx, 8) }
+        ).apply { rightMargin = Ui.dp(ctx, 12) }
         approveButton.contentDescription =
             "Approve — opens a menu: once, this session, always, " +
                 "1 hour, or next 5 times"
@@ -129,25 +129,18 @@ class ConsentChoicesView(
         denyButton.setOnClickListener {
             showMenu(ctx, denyButton, ConsentMenuLogic.denyChoices(rememberable))
         }
-        row.addView(approveButton)
         row.addView(denyButton)
+        row.addView(approveButton)
         root.addView(row)
         root.addView(Ui.spacer(ctx, 4))
         root.addView(
             Ui.body(
                 ctx,
                 if (rememberable) {
-                    "Tap Approve or Deny and pick how long it " +
-                        "applies. Remembered choices match this " +
-                        "exact thing only (no wildcards), stay on " +
-                        "this phone, and can be revoked any time " +
-                        "in Approval rules. \"Always\" expires " +
-                        "after 30 days; 1-hour / next-5 choices " +
-                        "are session-only."
+                    "Remembered choices match this exact thing " +
+                        "only and can be revoked in Approval rules."
                 } else {
-                    "Tap Approve or Deny and pick. This kind of " +
-                        "request is never remembered — it asks " +
-                        "for a fresh tap every time."
+                    "Never remembered — asks every time."
                 },
                 muted = true,
             ),

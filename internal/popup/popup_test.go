@@ -72,3 +72,34 @@ func TestCountdownAndGuard(t *testing.T) {
 		t.Fatalf("countdown %q", got)
 	}
 }
+
+func TestConsentCardOverflowRegression(t *testing.T) {
+	// v1.3.1 screenshot: 520px card, 28px padding, code column
+	// 464-32=432px. The old 0.55em budget claimed 58 chars fit
+	// and "Get-Service sshd" clipped off the card edge.
+	cmd := "Restart-Service sshd -Force; Start-Sleep 2; Get-Service sshd"
+	for _, scale := range []float64{1, 1.25, 1.5, 2} {
+		innerW := 464 * scale
+		chars := CharBudget(innerW-32*scale, 13, scale, 0.68)
+		lines := Wrap(cmd, chars)
+		if len(lines) < 2 {
+			t.Fatalf("scale %v: command not wrapped: %q", scale, lines)
+		}
+		joined := strings.Join(lines, " ")
+		if !strings.Contains(joined, "Get-Service sshd") {
+			t.Fatalf("scale %v: tail lost: %q", scale, lines)
+		}
+		for _, l := range lines {
+			if len([]rune(l)) > chars {
+				t.Fatalf("scale %v: line %q exceeds budget %d", scale, l, chars)
+			}
+		}
+		// Long meta path hard-breaks inside its column.
+		metaChars := CharBudget(innerW-140*scale, 13, scale, 0.68)
+		for _, l := range Wrap(`Exact command above · D:\DEV-FOLDER\very\long\path\without\spaces\file.txt`, metaChars) {
+			if len([]rune(l)) > metaChars {
+				t.Fatalf("scale %v: meta line %q exceeds %d", scale, l, metaChars)
+			}
+		}
+	}
+}

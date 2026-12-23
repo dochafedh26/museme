@@ -667,6 +667,26 @@ func revokeAllRules() {
 	refreshRules()
 }
 
+func prettyTarget(t string) string {
+	if strings.HasPrefix(t, "command sha256=") {
+		cwd := ""
+		if i := strings.Index(t, " cwd="); i >= 0 {
+			cwd = t[i+5:]
+		}
+		if cwd != "" {
+			return "Exact command above · " + cwd
+		}
+		return "Exact command shown above"
+	}
+	if strings.HasPrefix(t, "clipboard text ") {
+		return "Exact clipboard text shown above"
+	}
+	if strings.HasPrefix(t, "key_fp=") {
+		return "Key fingerprint " + strings.TrimPrefix(t, "key_fp=")
+	}
+	return t
+}
+
 // promptApproval shows the flexible consent card for one agent-gated
 // request and posts the human's choice back. The balloon is a
 // notification only (once-only, no actions, cannot create rules).
@@ -694,7 +714,7 @@ func promptApproval(pa *trayApproval) {
 		rememberable: pa.Rememberable,
 	}
 	if pa.Target != "" {
-		spec.meta = []promptMeta{{"Exact target", pa.Target}}
+		spec.meta = []promptMeta{{"Exact target", prettyTarget(pa.Target)}}
 	}
 	if !pa.Rememberable {
 		spec.warning = "Always asks — this can never be remembered."
@@ -750,12 +770,13 @@ func promptApproval(pa *trayApproval) {
 	case "exec_elevated":
 		balloon("MuseME elevated exec", "Approval needed: elevated command")
 		spec.title = "Elevated execution"
-		spec.body = "Your Muse requests ELEVATED execution:"
+		spec.subtitle = "Administrator approval required"
+		spec.body = "Your Muse wants to run this command with administrator rights."
 		spec.code = elevated.TruncateDisplay(pa.Detail, 1000)
 		spec.approveLabel = "Run once"
 		spec.glyph = "🛡"
 		spec.accent = colRed
-		spec.warning = "This will run as administrator after UAC."
+		spec.warning = "Windows UAC will ask again before it runs."
 		spec.fallbackText = "Your Muse requests ELEVATED execution:\n\n" +
 			elevated.TruncateDisplay(pa.Detail, 1000) + "\n\nApprove once?"
 		spec.fallbackTitle = "MuseME ELEVATED exec"
@@ -1890,13 +1911,13 @@ func doExecElevated(req *traySessionRequest) traySessionResult {
 	if !req.Preapproved && !showPrompt(promptSpec{
 		title:    "Elevated execution",
 		subtitle: req.Reason,
-		body:     "Your Muse requests ELEVATED execution:",
+		body:     "Your Muse wants to run this command with administrator rights.",
 		code:     elevated.TruncateDisplay(req.Command, 1000),
 		meta: []promptMeta{
 			{"Working directory", req.Cwd},
 			{"Timeout", fmt.Sprintf("%ds", timeoutSec)},
 		},
-		warning:       "This will run as administrator after UAC.",
+		warning:       "Windows UAC will ask again before it runs.",
 		approveLabel:  "Run once",
 		denyLabel:     "Deny once",
 		glyph:         "🛡",

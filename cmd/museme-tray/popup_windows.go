@@ -108,11 +108,11 @@ type promptSpec struct {
 }
 
 var (
-	colBlue  = rgb{10, 132, 255}
-	colCard  = rgb{30, 30, 34}
-	colCode  = rgb{18, 18, 21}
-	colMuted = rgb{168, 168, 180}
-	colFaint = rgb{120, 120, 132}
+	colBlue  = rgb{201, 162, 107} // warm sand (info accent)
+	colCard  = rgb{38, 34, 29}
+	colCode  = rgb{30, 26, 22}
+	colMuted = rgb{196, 181, 161}
+	colFaint = rgb{168, 152, 132}
 )
 
 // --- Prompt UI thread + watchdog (stuck-popup fix) ---------------------------
@@ -306,6 +306,8 @@ type promptState struct {
 	menu        []promptButton
 	codeText    string
 	bodyText    string
+	metaLines   [][]string
+	warningText string
 	lastSec     int // last rendered countdown second (render throttle)
 }
 
@@ -317,49 +319,70 @@ var (
 
 func (p *promptState) s(v float64) int { return int(v*p.scale + 0.5) }
 
-// optionsHeight reserves dropdown menu space under two buttons.
-func (p *promptState) optionsHeight() int {
-	if !p.spec.flexible {
-		return 0
-	}
-	return p.s(5*38 + 14)
-}
+// Dropdowns overlay upward; reserving menu space made the card
+// mostly empty (the v1.3.0 screenshot bug).
+func (p *promptState) optionsHeight() int { return 0 }
 func (p *promptState) layout() {
 	sw, sh := screenSize()
-	p.margin = p.s(28)
-	cardW := p.s(560)
-	if cardW > sw-p.s(40) {
-		cardW = sw - p.s(40)
+	p.margin = p.s(24)
+	cardW := p.s(520)
+	if cardW > sw-p.s(32) {
+		cardW = sw - p.s(32)
 	}
-	innerW := cardW - p.s(48)
-	codeChars := int(float64(innerW-p.s(28)) / (14 * p.scale * 0.55))
-	bodyChars := int(float64(innerW) / (15 * p.scale * 0.48))
-	codeLines := popup.CapLines(popup.Wrap(p.spec.code, codeChars), 10)
+	pad := p.s(28)
+	innerW := cardW - 2*pad
+	// Conservative char-width estimates: Consolas advance is
+	// ~0.55em on paper, but font substitution / hinting at some
+	// DPI scales renders wider, and an optimistic estimate clips
+	// the tail of the command (v1.3.1 screenshot: "Get-Service
+	// sshd" cut off). Budget 0.68em per code char and 0.56em per
+	// body char so Wrap breaks early; render also enables
+	// DT_WORDBREAK as a second line of defence.
+	codeChars := popup.CharBudget(float64(innerW-p.s(32)), 13, p.scale, 0.68)
+	bodyChars := popup.CharBudget(float64(innerW), 15, p.scale, 0.56)
+	codeLines := popup.CapLines(popup.Wrap(p.spec.code, codeChars), 8)
 	p.codeText = strings.Join(codeLines, "\n")
 	bodyLines := popup.CapLines(popup.Wrap(p.spec.body, bodyChars), 6)
 	p.bodyText = strings.Join(bodyLines, "\n")
-	h := p.s(24) + p.s(52)
-	if p.spec.subtitle != "" {
-		h += p.s(22)
-	}
-	h += p.s(10)
+	h := pad + p.s(48) + p.s(20)
 	if len(bodyLines) > 0 {
-		h += len(bodyLines)*p.s(21) + p.s(12)
+		h += len(bodyLines)*p.s(22) + p.s(14)
 	}
 	if p.spec.code != "" {
-		h += len(codeLines)*p.s(20) + p.s(28) + p.s(12)
+		h += len(codeLines)*p.s(20) + p.s(32) + p.s(14)
 	}
-	h += len(p.spec.meta) * p.s(22)
+	// Meta values pre-wrapped to the value column (hard-breaking
+	// long paths), capped at 2 lines with middle ellipsis, so
+	// height matches what render draws at any DPI.
+	p.metaLines = nil
+	metaChars := popup.CharBudget(float64(innerW-p.s(140)), 13, p.scale, 0.68)
+	for _, row := range p.spec.meta {
+		val := row.value
+		if r := []rune(val); len(r) > metaChars*2 {
+			keep := metaChars - 1
+			val = string(r[:keep]) + "…" + string(r[len(r)-keep:])
+		}
+		lines := popup.Wrap(val, metaChars)
+		if len(lines) > 2 {
+			lines = lines[:2]
+		}
+		p.metaLines = append(p.metaLines, lines)
+		h += p.metaHeight(lines)
+	}
 	if len(p.spec.meta) > 0 {
-		h += p.s(8)
+		h += p.s(6)
 	}
+	p.warningText = ""
 	if p.spec.warning != "" {
-		h += p.s(24) + p.s(8)
+		warnChars := popup.CharBudget(float64(innerW-p.s(28)), 14, p.scale, 0.58)
+		wlines := popup.CapLines(popup.Wrap("!  "+p.spec.warning, warnChars), 2)
+		p.warningText = strings.Join(wlines, "\n")
+		h += p.warningHeight() + p.s(16)
 	}
-	h += p.s(16) + p.s(46) + p.optionsHeight() + p.s(24)
+	h += p.s(50) + pad
 	cardH := h
-	if cardH > sh-p.s(60) {
-		cardH = sh - p.s(60)
+	if cardH > sh-p.s(48) {
+		cardH = sh - p.s(48)
 	}
 	p.winW = cardW + 2*p.margin
 	p.winH = cardH + 2*p.margin
@@ -373,17 +396,27 @@ func (p *promptState) layout() {
 	if approveLabel == "" {
 		approveLabel = "Approve"
 	}
-	if p.spec.flexible {
-		denyLabel += "  \u25be"
-		approveLabel += "  \u25be"
-	}
-	x0 := p.margin + p.s(24)
-	btnY := p.margin + cardH - p.s(24) - p.optionsHeight() - p.s(46)
-	btnW := p.s(190)
+	x0 := p.margin + pad
+	btnY := p.margin + cardH - pad - p.s(50)
+	btnW := (innerW - p.s(12)) / 2
 	p.buttons = []promptButton{
-		{choice: "deny_once", label: denyLabel, enabled: true, r: rect{int32(x0), int32(btnY), int32(x0 + btnW), int32(btnY + p.s(46))}},
-		{choice: "approve_once", label: approveLabel, approve: true, enabled: true, r: rect{int32(p.margin + cardW - p.s(24) - btnW), int32(btnY), int32(p.margin + cardW - p.s(24)), int32(btnY + p.s(46))}},
+		{choice: "deny_once", label: denyLabel, enabled: true, r: rect{int32(x0), int32(btnY), int32(x0 + btnW), int32(btnY + p.s(50))}},
+		{choice: "approve_once", label: approveLabel, approve: true, enabled: true, r: rect{int32(x0 + btnW + p.s(12)), int32(btnY), int32(x0 + innerW), int32(btnY + p.s(50))}},
 	}
+}
+func (p *promptState) metaHeight(lines []string) int {
+	if len(lines) > 1 {
+		return p.s(24) + (len(lines)-1)*p.s(20)
+	}
+	return p.s(26)
+}
+
+func (p *promptState) warningHeight() int {
+	lines := strings.Count(p.warningText, "\n") + 1
+	if lines > 1 {
+		return p.s(42) + (lines-1)*p.s(20)
+	}
+	return p.s(42)
 }
 
 // buttonAt returns the enabled button index at (x,y), or -1.
@@ -410,11 +443,14 @@ func (p *promptState) menuItems() []promptButton {
 		}
 	}
 	base := p.buttons[p.dropdown]
-	w := p.s(300)
-	x0 := int(base.r.right) - w
-	y := int(base.r.bottom) + p.s(8)
+	w := p.s(324)
+	x0 := int(base.r.left)
+	if p.dropdown == 1 {
+		x0 = int(base.r.right) - w
+	}
+	y := int(base.r.top) - p.s(8) - len(items)*p.s(42)
 	for i := range items {
-		items[i].r = rect{int32(x0), int32(y + i*p.s(38)), int32(x0 + w), int32(y + (i+1)*p.s(38))}
+		items[i].r = rect{int32(x0), int32(y + i*p.s(42)), int32(x0 + w), int32(y + (i+1)*p.s(42))}
 	}
 	return items
 }
@@ -707,185 +743,196 @@ func (p *promptState) render() {
 	m := p.margin
 	cardW, cardH := p.winW-2*m, p.winH-2*m
 	acc := p.spec.accent
-
-	// Drop shadow: stacked translucent rounded rects, offset down.
-	for i := 10; i >= 1; i-- {
-		c.roundedRect(m-i, m-i+p.s(6), m+cardW+i, m+cardH+i+p.s(6),
-			p.s(18)+i, 0, 0, 0, uint8(14))
+	pad := p.s(28)
+	innerW := cardW - 2*pad
+	for i := 12; i >= 1; i-- {
+		c.roundedRect(m-i, m-i+p.s(8), m+cardW+i, m+cardH+i+p.s(8), p.s(20)+i, 0, 0, 0, uint8(12))
 	}
-	// Card + subtle border.
-	c.roundedRect(m, m, m+cardW, m+cardH, p.s(18), colCard.r, colCard.g, colCard.b, 255)
-	c.ring(float64(m+cardW/2), float64(m+cardH/2), 0, 0, 0, 0, 0, 0) // no-op keep
-	border := rgb{58, 58, 66}
-	for x := m + p.s(18); x < m+cardW-p.s(18); x++ {
+	c.roundedRect(m, m, m+cardW, m+cardH, p.s(20), colCard.r, colCard.g, colCard.b, 255)
+	border := rgb{69, 60, 50}
+	for x := m + p.s(20); x < m+cardW-p.s(20); x++ {
 		c.setPx(x, m, border.r, border.g, border.b, 255)
 		c.setPx(x, m+cardH-1, border.r, border.g, border.b, 255)
 	}
-	for y := m + p.s(18); y < m+cardH-p.s(18); y++ {
+	for y := m + p.s(20); y < m+cardH-p.s(20); y++ {
 		c.setPx(m, y, border.r, border.g, border.b, 255)
 		c.setPx(m+cardW-1, y, border.r, border.g, border.b, 255)
 	}
-
-	// Countdown bar across the card top, red under 10s.
+	// Slim countdown progress, inset from rounded corners.
 	frac := popup.RemainingFraction(p.start, p.deadline, now)
 	barCol := acc
 	if time.Until(p.deadline) < 10*time.Second {
 		barCol = colRed
 	}
-	barW := int(float64(cardW-p.s(36)) * frac)
-	c.roundedRect(m+p.s(18), m+p.s(10), m+p.s(18)+barW, m+p.s(14), p.s(2),
-		barCol.r, barCol.g, barCol.b, 255)
-
-	x := m + p.s(24)
-	y := m + p.s(24)
-	// Accent icon in tinted circle.
-	ic := tint(acc, 0.22)
-	c.disc(float64(x+p.s(26)), float64(y+p.s(26)), float64(p.s(26)), ic.r, ic.g, ic.b, 255)
-	c.textEx(p.spec.glyph, x, y+p.s(4), p.s(52), p.s(44), p.s(26), 400,
-		"Segoe UI Emoji", acc.r, acc.g, acc.b, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix)
-	// Title + countdown text.
-	c.textEx(p.spec.title, x+p.s(66), y, cardW-p.s(66)-p.s(90), p.s(34),
-		p.s(21), 600, "Segoe UI", 255, 255, 255, dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
-	cd := popup.CountdownText(p.deadline, now)
-	c.textEx(cd, m+cardW-p.s(84), y, p.s(60), p.s(34), p.s(16), 600,
-		"Segoe UI", colFaint.r, colFaint.g, colFaint.b,
-		dtSingleLine|dtVCenter|dtRight|dtNoPrefix)
-	y += p.s(52)
-	if p.spec.subtitle != "" {
-		c.textEx(p.spec.subtitle, x+p.s(66), y-p.s(20), cardW-p.s(90), p.s(22),
-			p.s(15), 400, "Segoe UI", colMuted.r, colMuted.g, colMuted.b,
-			dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
+	c.roundedRect(m+pad, m+p.s(8), m+cardW-pad, m+p.s(11), p.s(2), 58, 51, 43, 255)
+	if frac > 0 {
+		c.roundedRect(m+pad, m+p.s(8), m+pad+int(float64(innerW)*frac), m+p.s(11), p.s(2), barCol.r, barCol.g, barCol.b, 255)
 	}
-	y += p.s(10)
-
-	innerW := cardW - p.s(48)
+	x := m + pad
+	y := m + pad
+	// Icon tile (not emoji-dependent circle): tinted rounded square + glyph.
+	ic := tint(acc, 0.20)
+	c.roundedRect(x, y, x+p.s(48), y+p.s(48), p.s(14), ic.r, ic.g, ic.b, 255)
+	glyph := p.spec.glyph
+	if glyph == "🛡" {
+		glyph = "!"
+	}
+	if glyph == "🖥" {
+		glyph = "▣"
+	}
+	if glyph == "📋" {
+		glyph = "≡"
+	}
+	if glyph == "🔗" {
+		glyph = "↗"
+	}
+	c.textEx(glyph, x, y+p.s(2), p.s(48), p.s(44), p.s(24), 600, "Segoe UI", lighten(acc, 0.25).r, lighten(acc, 0.25).g, lighten(acc, 0.25).b, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix)
+	// Countdown pill.
+	cd := popup.CountdownText(p.deadline, now)
+	pillW := p.s(64)
+	pillX := m + cardW - pad - pillW
+	c.roundedRect(pillX, y+p.s(4), pillX+pillW, y+p.s(34), p.s(15), 52, 46, 39, 255)
+	c.textEx(cd, pillX, y+p.s(4), pillW, p.s(30), p.s(14), 600, "Segoe UI", colMuted.r, colMuted.g, colMuted.b, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix)
+	titleX := x + p.s(64)
+	titleW := pillX - titleX - p.s(12)
+	c.textEx(p.spec.title, titleX, y-p.s(2), titleW, p.s(30), p.s(20), 600, "Segoe UI", 244, 237, 227, dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
+	if p.spec.subtitle != "" && p.spec.subtitle != p.spec.title {
+		c.textEx(p.spec.subtitle, titleX, y+p.s(26), titleW, p.s(22), p.s(14), 400, "Segoe UI", colMuted.r, colMuted.g, colMuted.b, dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
+	}
+	y += p.s(48) + p.s(20)
 	if p.bodyText != "" {
 		lines := strings.Count(p.bodyText, "\n") + 1
-		c.textEx(p.bodyText, x, y, innerW, lines*p.s(21), p.s(15), 400,
-			"Segoe UI", 225, 225, 232, dtWordBreak|dtNoPrefix)
-		y += lines*p.s(21) + p.s(12)
+		c.textEx(p.bodyText, x, y, innerW, lines*p.s(22), p.s(15), 400, "Segoe UI", 238, 230, 218, dtWordBreak|dtNoPrefix)
+		y += lines*p.s(22) + p.s(14)
 	}
 	if p.spec.code != "" {
 		lines := strings.Count(p.codeText, "\n") + 1
-		blockH := lines*p.s(20) + p.s(28)
-		c.roundedRect(x, y, x+innerW, y+blockH, p.s(12),
-			colCode.r, colCode.g, colCode.b, 255)
-		// Accent edge stripe.
-		c.roundedRect(x, y+p.s(10), x+p.s(4), y+blockH-p.s(10), p.s(2),
-			acc.r, acc.g, acc.b, 255)
-		c.textEx(p.codeText, x+p.s(16), y+p.s(14), innerW-p.s(28),
-			lines*p.s(20), p.s(14), 400, "Consolas",
-			210, 220, 235, dtNoPrefix)
-		y += blockH + p.s(12)
+		blockH := lines*p.s(20) + p.s(32)
+		c.roundedRect(x, y, x+innerW, y+blockH, p.s(14), colCode.r, colCode.g, colCode.b, 255)
+		c.roundedRect(x, y+p.s(12), x+p.s(3), y+blockH-p.s(12), p.s(2), acc.r, acc.g, acc.b, 255)
+		c.textEx(p.codeText, x+p.s(16), y+p.s(16), innerW-p.s(32), lines*p.s(20), p.s(13), 400, "Consolas", 232, 220, 200, dtWordBreak|dtNoPrefix)
+		y += blockH + p.s(14)
 	}
-	for _, row := range p.spec.meta {
-		c.textEx(row.label, x, y, p.s(150), p.s(22), p.s(13), 600,
-			"Segoe UI", colFaint.r, colFaint.g, colFaint.b,
-			dtSingleLine|dtVCenter|dtNoPrefix)
-		c.textEx(row.value, x+p.s(150), y, innerW-p.s(150), p.s(22),
-			p.s(14), 400, "Segoe UI", 225, 225, 232,
-			dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
-		y += p.s(22)
+	for i, row := range p.spec.meta {
+		lines := p.metaLines[i]
+		h := p.metaHeight(lines)
+		c.textEx(strings.ToUpper(row.label), x, y, p.s(132), p.s(24), p.s(11), 600, "Segoe UI", colFaint.r, colFaint.g, colFaint.b, dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
+		c.textEx(strings.Join(lines, "\n"), x+p.s(140), y+p.s(2), innerW-p.s(140), h, p.s(13), 400, "Consolas", 234, 224, 208, dtWordBreak|dtNoPrefix)
+		y += h
 	}
 	if len(p.spec.meta) > 0 {
-		y += p.s(8)
+		y += p.s(6)
 	}
 	if p.spec.warning != "" {
-		wc := tint(acc, 0.18)
-		c.roundedRect(x, y, x+innerW, y+p.s(24)+p.s(8), p.s(8), wc.r, wc.g, wc.b, 255)
-		c.textEx(p.spec.warning, x+p.s(12), y, innerW-p.s(24), p.s(32),
-			p.s(14), 600, "Segoe UI", lighten(acc, 0.35).r,
-			lighten(acc, 0.35).g, lighten(acc, 0.35).b,
-			dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
-	}
-
-	if p.spec.flexible && p.dropdown >= 0 {
-		for i, b := range p.menuItems() {
-			p.renderButton(c, 100+i, b, now)
-		}
+		wc := tint(acc, 0.16)
+		wh := p.warningHeight()
+		c.roundedRect(x, y, x+innerW, y+wh, p.s(12), wc.r, wc.g, wc.b, 255)
+		c.textEx(p.warningText, x+p.s(14), y+p.s(11), innerW-p.s(28), wh-p.s(22), p.s(14), 600, "Segoe UI", lighten(acc, 0.42).r, lighten(acc, 0.42).g, lighten(acc, 0.42).b, dtWordBreak|dtNoPrefix)
 	}
 	for i, b := range p.buttons {
 		p.renderButton(c, i, b, now)
 	}
-
-	// Fade + slight slide-in over ~150ms.
+	if p.spec.flexible && p.dropdown >= 0 {
+		items := p.menuItems()
+		if len(items) > 0 {
+			x0, y0 := int(items[0].r.left), int(items[0].r.top)
+			x1, y1 := int(items[len(items)-1].r.right), int(items[len(items)-1].r.bottom)
+			for i := 8; i >= 1; i-- {
+				c.roundedRect(x0-i, y0-i+p.s(4), x1+i, y1+i+p.s(4), p.s(14)+i, 0, 0, 0, uint8(16))
+			}
+			c.roundedRect(x0, y0, x1, y1, p.s(14), 48, 43, 37, 255)
+			for i, b := range items {
+				p.renderButton(c, 100+i, b, now)
+			}
+		}
+	}
 	prog := math.Min(1, float64(now.Sub(p.start))/float64(150*time.Millisecond))
 	fade := 0.15 + 0.85*prog
-	slide := int(float64(p.s(12)) * (1 - prog))
+	slide := int(float64(p.s(10)) * (1 - prog))
 	c.present(p.hwnd, p.winX, p.winY+slide, fade)
 }
-
 func (p *promptState) renderButton(c *canvas, idx int, b promptButton, now time.Time) {
 	x0, y0, x1, y1 := int(b.r.left), int(b.r.top), int(b.r.right), int(b.r.bottom)
 	hover := p.hover == idx && b.enabled
 	pressed := p.pressed == idx && b.enabled
 	acc := p.spec.accent
-	font := p.s(16)
-	radius := p.s(12)
 	if b.small {
-		font = p.s(13)
-		radius = p.s(9)
-	}
-	if !b.enabled {
-		// Disabled remembering option (never-remember category).
-		c.roundedRect(x0, y0, x1, y1, radius, 34, 34, 40, 255)
-		c.textEx(b.label, x0, y0, x1-x0, y1-y0, font, 600, "Segoe UI",
-			105, 105, 115, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix|dtEllipsis)
+		font := p.s(14)
+		bg := rgb{48, 43, 37}
+		if hover {
+			bg = rgb{62, 55, 47}
+		}
+		if pressed {
+			bg = rgb{40, 36, 31}
+		}
+		c.roundedRect(x0+p.s(6), y0+p.s(3), x1-p.s(6), y1-p.s(3), p.s(10), bg.r, bg.g, bg.b, 255)
+		tc := rgb{242, 235, 224}
+		if !b.enabled {
+			tc = rgb{150, 138, 122}
+		}
+		c.textEx(b.label, x0+p.s(18), y0, x1-x0-p.s(36), y1-y0, font, 500, "Segoe UI", tc.r, tc.g, tc.b, dtSingleLine|dtVCenter|dtNoPrefix|dtEllipsis)
 		return
 	}
+	font := p.s(15)
+	if len([]rune(b.label)) > 16 {
+		font = p.s(13)
+	}
+	radius := p.s(14)
+	guard := popup.GuardFraction(p.start, now)
 	if b.approve {
 		bg := acc
-		if b.small {
-			bg = tint(acc, 0.55)
-		}
 		if hover {
-			bg = lighten(bg, 0.12)
+			bg = lighten(bg, 0.10)
 		}
 		if pressed {
-			bg = tint(bg, 0.85)
+			bg = tint(bg, 0.86)
 		}
-		guard := popup.GuardFraction(p.start, now)
 		if guard < 1 {
-			bg = tint(bg, 0.45)
+			bg = tint(bg, 0.42)
 		}
 		c.roundedRect(x0, y0, x1, y1, radius, bg.r, bg.g, bg.b, 255)
-		if guard < 1 && !b.small {
-			// Progress fill showing when Approve arms.
+		if guard < 1 {
 			fw := int(float64(x1-x0) * guard)
-			c.roundedRect(x0, y1-p.s(5), x0+fw, y1, p.s(2), 255, 255, 255, 200)
+			c.roundedRect(x0+p.s(10), y1-p.s(6), x0+p.s(10)+fw-p.s(20), y1-p.s(3), p.s(2), 255, 255, 255, 210)
 		}
-		tc := rgb{255, 255, 255}
-		if guard < 1 {
-			tc = rgb{200, 200, 205}
-		}
-		c.textEx(b.label, x0, y0, x1-x0, y1-y0, font, 600, "Segoe UI",
-			tc.r, tc.g, tc.b, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix|dtEllipsis)
 	} else {
-		bg := rgb{42, 42, 48}
+		bg := rgb{58, 52, 44}
 		if hover {
-			bg = rgb{54, 54, 62}
+			bg = rgb{70, 62, 52}
 		}
 		if pressed {
-			bg = rgb{36, 36, 42}
+			bg = rgb{50, 44, 38}
 		}
 		c.roundedRect(x0, y0, x1, y1, radius, bg.r, bg.g, bg.b, 255)
-		for x := x0 + p.s(12); x < x1-p.s(12); x++ {
-			c.setPx(x, y0, 80, 80, 92, 255)
-			c.setPx(x, y1-1, 80, 80, 92, 255)
+	}
+	tc := rgb{244, 237, 227}
+	if b.approve && int(acc.r)+int(acc.g)+int(acc.b) > 420 {
+		tc = rgb{38, 34, 29} // dark text on sand/cream fill
+	}
+	if b.approve && guard < 1 {
+		tc = rgb{214, 202, 186}
+	}
+	labelW := x1 - x0
+	if p.spec.flexible {
+		labelW -= p.s(44)
+	}
+	c.textEx(b.label, x0, y0, labelW, y1-y0, font, 600, "Segoe UI", tc.r, tc.g, tc.b, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix|dtEllipsis)
+	if p.spec.flexible {
+		div := x1 - p.s(44)
+		for yy := y0 + p.s(12); yy < y1-p.s(12); yy++ {
+			c.setPx(div, yy, 255, 255, 255, 70)
 		}
-		c.textEx(b.label, x0, y0, x1-x0, y1-y0, font, 600, "Segoe UI",
-			235, 235, 240, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix|dtEllipsis)
+		c.textEx("▾", div, y0, p.s(44), y1-y0, p.s(15), 600, "Segoe UI", tc.r, tc.g, tc.b, dtSingleLine|dtVCenter|dtCenter|dtNoPrefix)
 	}
 	if p.focus == idx {
-		// Focus ring (starts on Deny once).
-		fc := rgb{150, 180, 255}
-		for x := x0 - 3; x < x1+3; x++ {
-			c.setPx(x, y0-3, fc.r, fc.g, fc.b, 255)
-			c.setPx(x, y1+2, fc.r, fc.g, fc.b, 255)
+		fc := rgb{224, 196, 150}
+		for x := x0 - p.s(3); x < x1+p.s(3); x++ {
+			c.setPx(x, y0-p.s(3), fc.r, fc.g, fc.b, 255)
+			c.setPx(x, y1+p.s(2), fc.r, fc.g, fc.b, 255)
 		}
-		for y := y0 - 3; y < y1+3; y++ {
-			c.setPx(x0-3, y, fc.r, fc.g, fc.b, 255)
-			c.setPx(x1+2, y, fc.r, fc.g, fc.b, 255)
+		for y := y0 - p.s(3); y < y1+p.s(3); y++ {
+			c.setPx(x0-p.s(3), y, fc.r, fc.g, fc.b, 255)
+			c.setPx(x1+p.s(2), y, fc.r, fc.g, fc.b, 255)
 		}
 	}
 }

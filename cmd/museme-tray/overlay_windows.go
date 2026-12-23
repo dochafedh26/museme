@@ -515,8 +515,8 @@ func (c *canvas) present(win uintptr, x, y int, fade float64) {
 type rgb struct{ r, g, b uint8 }
 
 var (
-	colRed   = rgb{255, 59, 48}
-	colAmber = rgb{255, 149, 0}
+	colRed   = rgb{229, 72, 77} // danger semantics only
+	colAmber = rgb{224, 164, 88}
 	colWhite = rgb{255, 255, 255}
 )
 

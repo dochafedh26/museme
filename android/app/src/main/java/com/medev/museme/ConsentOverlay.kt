@@ -95,17 +95,23 @@ object ConsentOverlay {
         val wm = ctx.getSystemService(WindowManager::class.java) ?: return false
 
         val card = Ui.card(ctx)
-        card.addView(Ui.body(ctx, "MuseME — consent required", muted = true))
+        card.addView(Ui.body(ctx, "MUSEME  ·  CONSENT REQUIRED", muted = true))
         card.addView(Ui.spacer(ctx, 8))
-        card.addView(Ui.title(ctx, p.title, 24f))
+        card.addView(Ui.title(ctx, p.title, 21f))
         card.addView(Ui.spacer(ctx, 12))
 
         val detailView = Ui.body(ctx, p.detail)
         val detailScroll = ScrollView(ctx)
         detailScroll.layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
-            Ui.dp(ctx, 200),
+            Ui.dp(ctx, 180),
         )
+        detailScroll.setPadding(Ui.dp(ctx, 14), Ui.dp(ctx, 12), Ui.dp(ctx, 14), Ui.dp(ctx, 12))
+        detailScroll.background = android.graphics.drawable.GradientDrawable().apply {
+            cornerRadius = Ui.dp(ctx.applicationContext, 14).toFloat()
+            setColor(Ui.CODE_BG)
+            setStroke(Ui.dp(ctx.applicationContext, 1), Ui.CARD_BORDER)
+        }
         detailScroll.addView(detailView)
         card.addView(detailScroll)
         card.addView(Ui.spacer(ctx, 12))
@@ -215,7 +221,7 @@ object ConsentOverlay {
                 }
                 val now = System.currentTimeMillis()
                 val remainingSec = ((p.deadlineMs - now) / 1000).coerceAtLeast(0)
-                countdownView.text = "Auto-deny in ${remainingSec}s"
+                countdownView.text = "Auto-deny in ${remainingSec / 60}:${(remainingSec % 60).toString().padStart(2, '0')}"
                 val guardDone = ConsentGuard.approveAllowed(
                     maxOf(shownAtMs, p.createdMs), now,
                 )

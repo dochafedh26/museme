@@ -13,18 +13,22 @@ import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 
-/** Shared programmatic dark UI (no Compose, no layouts): #121212
- *  background, red #FF3B30 accent, rounded cards — same design
- *  language as the Windows consent card. */
+/** Shared programmatic warm-neutral dark UI (no Compose, no
+ *  layouts): cream text on warm charcoal, sand primary, red
+ *  reserved for danger semantics — same design language as the
+ *  Windows consent card. */
 object Ui {
-    val BG: Int = Color.parseColor("#121212")
-    val CARD: Int = Color.parseColor("#1E1E1E")
-    val CARD_BORDER: Int = Color.parseColor("#2C2C2C")
-    val TEXT: Int = Color.parseColor("#F2F2F2")
-    val MUTED: Int = Color.parseColor("#A8A8A8")
-    val ACCENT: Int = Color.parseColor("#FF3B30")
-    val GREEN: Int = Color.parseColor("#30D158")
-    val AMBER: Int = Color.parseColor("#FF9F0A")
+    val BG: Int = Color.parseColor("#1A1714")
+    val CARD: Int = Color.parseColor("#26221D")
+    val CARD_BORDER: Int = Color.parseColor("#453C32")
+    val TEXT: Int = Color.parseColor("#F4EDE3")
+    val MUTED: Int = Color.parseColor("#C4B5A1")
+    val ACCENT: Int = Color.parseColor("#E5484D") // danger only
+    val PRIMARY: Int = Color.parseColor("#EDE3D3")
+    val ON_PRIMARY: Int = Color.parseColor("#26221D")
+    val CODE_BG: Int = Color.parseColor("#1E1A16")
+    val GREEN: Int = Color.parseColor("#8FB573")
+    val AMBER: Int = Color.parseColor("#E0A458")
 
     fun dp(ctx: Context, value: Int): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), ctx.resources.displayMetrics,
@@ -35,11 +39,11 @@ object Ui {
         layout.orientation = LinearLayout.VERTICAL
         val bg = GradientDrawable()
         bg.shape = GradientDrawable.RECTANGLE
-        bg.cornerRadius = dp(ctx, 16).toFloat()
+        bg.cornerRadius = dp(ctx, 24).toFloat()
         bg.setColor(CARD)
         bg.setStroke(dp(ctx, 1), CARD_BORDER)
         layout.background = bg
-        val pad = dp(ctx, 16)
+        val pad = dp(ctx, 24)
         layout.setPadding(pad, pad, pad, pad)
         val params = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -96,7 +100,7 @@ object Ui {
         val states = StateListDrawable()
         states.addState(
             intArrayOf(-android.R.attr.state_enabled),
-            shape(Color.parseColor("#3A3A3A")),
+            shape(Color.parseColor("#453C32")),
         )
         states.addState(intArrayOf(android.R.attr.state_pressed), shape(fill))
         states.addState(intArrayOf(), shape(fill))
@@ -106,12 +110,12 @@ object Ui {
     fun primaryButton(ctx: Context, text: String): Button {
         val button = Button(ctx)
         button.text = text
-        button.setTextColor(Color.WHITE)
+        button.setTextColor(ON_PRIMARY)
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
         button.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
-        button.background = buttonBackground(ctx, ACCENT, null)
+        button.background = buttonBackground(ctx, PRIMARY, null)
         button.isAllCaps = false
-        button.minHeight = dp(ctx, 48)
+        button.minHeight = dp(ctx, 54)
         val params = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -126,9 +130,9 @@ object Ui {
         button.text = text
         button.setTextColor(TEXT)
         button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-        button.background = buttonBackground(ctx, Color.parseColor("#2C2C2C"), CARD_BORDER)
+        button.background = buttonBackground(ctx, Color.parseColor("#3A342C"), CARD_BORDER)
         button.isAllCaps = false
-        button.minHeight = dp(ctx, 48)
+        button.minHeight = dp(ctx, 54)
         val params = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,

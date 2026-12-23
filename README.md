@@ -15,7 +15,7 @@ Everything runs over your private [Tailscale](https://tailscale.com) network. No
 > [!IMPORTANT]
 > **MuseME is an independent, community project. It is not affiliated with, endorsed by, or supported by Meta.** "Muse" is Meta's product; MuseME is a third-party companion tool built by a Muse user, for Muse users. Use it at your own risk, and read [SECURITY.md](SECURITY.md) and [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) before installing.
 
-**Latest release: v1.3.0** (Windows) with **Android v0.5.0 alpha**. Windows proven on a clean Windows 11 VM and a real laptop; Android proven on a real phone. Unsigned Windows build: SmartScreen warning expected — verify `SHA256SUMS`.
+**Latest release: v1.3.1** (Windows) with **Android v0.5.1 alpha**. Windows proven on a clean Windows 11 VM and a real laptop; Android proven on a real phone. Unsigned Windows build: SmartScreen warning expected — verify `SHA256SUMS`.
 
 ## Features
 
@@ -34,7 +34,7 @@ Everything runs over your private [Tailscale](https://tailscale.com) network. No
 - **Address refresh** — if your PC's tailnet IP changes, the tray notices, updates itself, and pairing codes always carry the current address.
 - **Pause & read-only switches** — freeze everything, or allow reads but no writes/exec, from the tray menu.
 
-## Android companion (v0.5.0 alpha)
+## Android companion (v0.5.1 alpha)
 
 Same pairing, signed-request and consent model on your phone, sideloaded from the GitHub release APK (not on Google Play — see [docs/ANDROID.md](docs/ANDROID.md) for why):
 
@@ -77,7 +77,7 @@ In short:
 
 First, the three Tailscale pieces must share one tailnet: **(1)** Tailscale on this PC, **(2)** Tailscale connected for your Muse VM (Muse's Tailscale connector), **(3)** the same account/tailnet on both. Setup can help with (1); your Muse's setup prompt covers (2).
 
-1. Download `MuseME-Setup-1.3.0.exe` from the [latest release](../../releases) and verify it against `SHA256SUMS` from the same release.
+1. Download `MuseME-Setup-1.3.1.exe` from the [latest release](../../releases) and verify it against `SHA256SUMS` from the same release.
 2. Run it and approve the UAC prompt. The wizard will:
    - check Tailscale; if it's missing or signed out, offer **"Install Tailscale for me"** (official installer, signature-verified, then sign-in opens and the wizard waits for your tailnet address) or let you install it manually and click recheck;
    - ask which folder to share with Muse (default: `%USERPROFILE%\MuseMEWorkspace`);

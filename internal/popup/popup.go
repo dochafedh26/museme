@@ -129,3 +129,20 @@ func CountdownText(deadline, now time.Time) string {
 	sec := int(d.Round(time.Second).Seconds())
 	return fmt.Sprintf("%d:%02d", sec/60, sec%60)
 }
+
+// CharBudget estimates how many characters fit a text column of
+// widthPx at fontPx, budgeting emFactor em per character. Callers
+// pass conservative factors (code 0.68, body 0.56) because font
+// substitution/hinting can render wider than the nominal advance;
+// an optimistic budget clips text at the card edge instead of
+// wrapping it.
+func CharBudget(widthPx, fontPx, scale, emFactor float64) int {
+	if fontPx <= 0 || scale <= 0 || emFactor <= 0 {
+		return 20
+	}
+	n := int(widthPx / (fontPx * scale * emFactor))
+	if n < 16 {
+		return 16
+	}
+	return n
+}
