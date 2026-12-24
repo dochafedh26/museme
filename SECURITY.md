@@ -15,7 +15,7 @@ Include: affected version, what an attacker gains, and steps to reproduce (a pro
 
 | Version | Supported |
 |---|---|
-| 1.3.0 | ✅ (current; Android v0.5.0 alpha) |
+| 1.3.2 | ✅ (current; Android v0.5.2 alpha) |
 | 1.0.0 | ✅ |
 | 1.0.0-rc1 | ❌ — upgrade |
 | pre-1.0 private builds | ❌ — upgrade |

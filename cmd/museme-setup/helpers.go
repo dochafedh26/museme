@@ -48,12 +48,12 @@ import (
 	"unicode/utf16"
 
 	"museme/internal/tailscale"
+	"museme/internal/version"
 )
 
-// Version is the release this setup installs. Kept as a const (the core
-// agent also uses a const), so the build scripts name artifacts with the
-// same string instead of using -ldflags -X.
-const Version = "1.3.0"
+// Version is the release this setup installs. Single source of truth:
+// internal/version, shared by agent, tray, client and Setup UI.
+const Version = version.Version
 
 const (
 	AgentUserName   = "museme"

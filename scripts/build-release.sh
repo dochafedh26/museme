@@ -5,12 +5,14 @@
 #   scripts/build-release.sh
 #   GO=/path/to/go KEEP_ASSETS=1 scripts/build-release.sh
 #
-# Outputs dist/ with SHA256SUMS. Version is a const in the sources
-# (cmd/museme-setup Version, core agent version) — keep VERSION here
-# in sync; it only names artifacts.
+# Outputs dist/ with SHA256SUMS. Version is read from the single
+# source of truth (internal/version/version.go); VERSION env may
+# override artifact naming only if it matches that const.
 set -euo pipefail
 
-VERSION="${VERSION:-1.3.2}"
+SRC_VERSION="$(sed -n 's/.*const Version = "\([^"]*\)".*/\1/p' "$(dirname "${BASH_SOURCE[0]}")/../internal/version/version.go" | head -1)"
+VERSION="${VERSION:-$SRC_VERSION}"
+if [ "$VERSION" != "$SRC_VERSION" ]; then echo "error: VERSION=$VERSION != internal/version $SRC_VERSION" >&2; exit 1; fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"museme/internal/version"
 )
 
 func TestGeneratePassword(t *testing.T) {
@@ -502,5 +504,11 @@ func TestDoneScreenTextAndCopyLabel(t *testing.T) {
 		if got := CopyPromptButtonLabel(c.paired, c.state); got != c.want {
 			t.Errorf("CopyPromptButtonLabel(%v,%q) = %q, want %q", c.paired, c.state, got, c.want)
 		}
+	}
+}
+
+func TestSetupVersionSingleSource(t *testing.T) {
+	if Version != version.Version {
+		t.Fatalf("Setup Version %q != internal/version %q", Version, version.Version)
 	}
 }

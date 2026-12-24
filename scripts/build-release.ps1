@@ -4,11 +4,13 @@
 #   powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
 #   $env:KEEP_ASSETS=1; scripts\build-release.ps1
 #
-# Outputs dist\ with SHA256SUMS. Version is a const in the sources;
-# keep $Version here in sync (it only names artifacts).
+# Outputs dist\ with SHA256SUMS. Version is read from the single
+# source of truth (internal\version\version.go).
 $ErrorActionPreference = 'Stop'
 
-$Version = if ($env:VERSION) { $env:VERSION } else { '1.2.4' }
+$SrcVersion = (Select-String -Path (Join-Path $PSScriptRoot '..\internal\version\version.go') -Pattern 'const Version = "([^"]+)"').Matches[0].Groups[1].Value
+$Version = if ($env:VERSION) { $env:VERSION } else { $SrcVersion }
+if ($Version -ne $SrcVersion) { throw "VERSION=$Version != internal/version $SrcVersion" }
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
